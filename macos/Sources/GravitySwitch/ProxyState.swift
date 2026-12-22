@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Network
 import Security
 import SwiftUI
 
@@ -21,8 +22,12 @@ final class ProxyState: ObservableObject {
     @Published var selfTestSummary: String?
     @Published var liveTestOutcome: LiveTestOutcome?
     @Published private(set) var cachedLanIPv4: String?
+    @Published var portError: String?
     @Published var isVisible: Bool = false {
-        didSet { updatePollingLoop() }
+        didSet {
+            updatePollingLoop()
+            updatePathMonitor()
+        }
     }
     var efficientMode: Bool = false
 
@@ -32,8 +37,12 @@ final class ProxyState: ObservableObject {
 
     @Published var portText: String {
         didSet {
-            if let parsed = Int(portText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(parsed) {
+            let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let parsed = Int(trimmed), (1...65535).contains(parsed) {
+                if portError != nil { portError = nil }
                 UserDefaults.standard.set(parsed, forKey: Keys.port)
+            } else {
+                portError = "Enter a valid port (1–65535)"
             }
         }
     }
@@ -43,6 +52,7 @@ final class ProxyState: ObservableObject {
             if lanAccess {
                 refreshLanIPv4()
             }
+            updatePathMonitor()
         }
     }
     @Published var apiKey: String {
@@ -71,6 +81,8 @@ final class ProxyState: ObservableObject {
 
     private let client: EngineClient
     private var pollTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.gravityswitch.path-monitor", qos: .utility)
     private var hasAutoStarted = false
 
     init(client: EngineClient) {
@@ -84,13 +96,31 @@ final class ProxyState: ObservableObject {
         self.autoStart = defaults.object(forKey: Keys.autoStart) as? Bool ?? false
         self.idleTimeoutSecs = defaults.object(forKey: Keys.idleTimeoutSecs) as? Int ?? 1800
         self.modelAliases = defaults.dictionary(forKey: Keys.modelAliases) as? [String: String] ?? [:]
+        if self.lanAccess {
+            self.cachedLanIPv4 = Self.detectLocalIPv4()
+            updatePathMonitor()
+        }
     }
 
     var configuredPort: Int {
-        if let parsed = Int(portText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(parsed) {
+        if let parsed = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(parsed) {
             return parsed
         }
+        if let stored = UserDefaults.standard.object(forKey: Keys.port) as? Int, (1...65535).contains(stored) {
+            return stored
+        }
         return 8045
+    }
+
+    private func validatedPort() -> Int? {
+        let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = Int(trimmed), (1...65535).contains(parsed) {
+            if portError != nil { portError = nil }
+            return parsed
+        }
+        portError = "Enter a valid port (1–65535)"
+        onNotice?("Invalid proxy port — enter a value between 1 and 65535", true)
+        return nil
     }
 
     var lanIPv4: String? {
@@ -98,7 +128,10 @@ final class ProxyState: ObservableObject {
     }
 
     func refreshLanIPv4() {
-        cachedLanIPv4 = Self.detectLocalIPv4()
+        let next = Self.detectLocalIPv4()
+        if cachedLanIPv4 != next {
+            cachedLanIPv4 = next
+        }
     }
 
     func trimTransientCaches() {
@@ -153,8 +186,9 @@ final class ProxyState: ObservableObject {
 
     func startProxy() {
         guard !isBusy else { return }
-        let port = configuredPort
-        portText = "\(port)"
+        guard let port = validatedPort() else { return }
+        if portText != "\(port)" { portText = "\(port)" }
+        refreshLanIPv4()
         isBusy = true
 
         Task { [weak self] in
@@ -179,8 +213,9 @@ final class ProxyState: ObservableObject {
 
     func applyAndRestartProxy() {
         guard !isBusy else { return }
-        let port = configuredPort
-        portText = "\(port)"
+        guard let port = validatedPort() else { return }
+        if portText != "\(port)" { portText = "\(port)" }
+        refreshLanIPv4()
         isBusy = true
 
         Task { [weak self] in
@@ -224,6 +259,9 @@ final class ProxyState: ObservableObject {
     }
 
     func refreshStatus() {
+        if lanAccess {
+            refreshLanIPv4()
+        }
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -376,7 +414,8 @@ final class ProxyState: ObservableObject {
                     "max_tokens": 16
                 ]
             case .gemini:
-                urlStr = "\(base)/v1beta/models/\(model):generateContent"
+                let encodedModel = Self.urlPathEncoded(model)
+                urlStr = "\(base)/v1beta/models/\(encodedModel):generateContent"
                 if !key.isEmpty { headers["x-goog-api-key"] = key }
                 bodyObj = [
                     "contents": [["role": "user", "parts": [["text": "Reply with exactly: OK"]]]]
@@ -432,42 +471,57 @@ final class ProxyState: ObservableObject {
 
         switch format {
         case .curl:
+            let url = Self.shellSingleQuoted("http://\(host):\(port)/v1/chat/completions")
+            let authHeader = Self.shellSingleQuoted("Authorization: Bearer \(effectiveKey)")
+            let jsonModel = Self.jsonEncoded(model)
+            let payload = Self.shellSingleQuoted("{\"model\":\(jsonModel),\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}")
             return """
-            curl http://\(host):\(port)/v1/chat/completions \\
-              -H "Authorization: Bearer \(effectiveKey)" \\
+            curl \(url) \\
+              -H \(authHeader) \\
               -H "Content-Type: application/json" \\
-              -d '{"model":"\(model)","messages":[{"role":"user","content":"Hello"}]}'
+              -d \(payload)
             """
         case .python:
+            let pyBase = Self.jsonEncoded("http://\(host):\(port)/v1")
+            let pyKey = Self.jsonEncoded(effectiveKey)
+            let pyModel = Self.jsonEncoded(model)
             return """
             from openai import OpenAI
 
-            client = OpenAI(base_url="http://\(host):\(port)/v1", api_key="\(effectiveKey)")
+            client = OpenAI(base_url=\(pyBase), api_key=\(pyKey))
             resp = client.chat.completions.create(
-                model="\(model)",
+                model=\(pyModel),
                 messages=[{"role": "user", "content": "Hello"}],
             )
             print(resp.choices[0].message.content)
             """
         case .claudeCode:
+            let baseUrl = Self.shellSingleQuoted("http://\(host):\(port)")
+            let token = Self.shellSingleQuoted(effectiveKey)
+            let safeModel = Self.shellSingleQuoted(model)
             return """
-            export ANTHROPIC_BASE_URL="http://\(host):\(port)"
-            export ANTHROPIC_AUTH_TOKEN="\(effectiveKey)"
-            claude --model "\(model)"
+            export ANTHROPIC_BASE_URL=\(baseUrl)
+            export ANTHROPIC_AUTH_TOKEN=\(token)
+            claude --model \(safeModel)
             """
         case .openai:
+            let jsBase = Self.jsonEncoded("http://\(host):\(port)/v1")
+            let jsKey = Self.jsonEncoded(effectiveKey)
             return """
             import OpenAI from "openai";
 
             const client = new OpenAI({
-              baseURL: "http://\(host):\(port)/v1",
-              apiKey: "\(effectiveKey)",
+              baseURL: \(jsBase),
+              apiKey: \(jsKey),
             });
             """
         case .gemini:
+            let encodedModel = Self.urlPathEncoded(model)
+            let url = Self.shellSingleQuoted("http://\(host):\(port)/v1beta/models/\(encodedModel):generateContent")
+            let apiKeyHeader = Self.shellSingleQuoted("x-goog-api-key: \(effectiveKey)")
             return """
-            curl "http://\(host):\(port)/v1beta/models/\(model):generateContent" \\
-              -H "x-goog-api-key: \(effectiveKey)" \\
+            curl \(url) \\
+              -H \(apiKeyHeader) \\
               -H "Content-Type: application/json" \\
               -d '{"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}'
             """
@@ -504,6 +558,29 @@ final class ProxyState: ObservableObject {
     func shutdown() {
         pollTask?.cancel()
         pollTask = nil
+        stopPathMonitor()
+    }
+
+    private func updatePathMonitor() {
+        let shouldMonitor = lanAccess || isVisible
+        if shouldMonitor && pathMonitor == nil {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.lanAccess || self.isVisible else { return }
+                    self.refreshLanIPv4()
+                }
+            }
+            monitor.start(queue: pathMonitorQueue)
+            pathMonitor = monitor
+        } else if !shouldMonitor {
+            stopPathMonitor()
+        }
+    }
+
+    private func stopPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
     }
 
     private func applyStatus(_ next: ProxyStatusPayload) {
@@ -629,6 +706,50 @@ final class ProxyState: ObservableObject {
             }
         }
         return String(data: data, encoding: .utf8)?.prefix(120).description ?? ""
+    }
+
+    nonisolated private static let modelPathAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/:")
+        return set
+    }()
+
+    nonisolated private static func urlPathEncoded(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: modelPathAllowed) ?? value
+    }
+
+    nonisolated private static func shellSingleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    nonisolated private static func jsonEncoded(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes]),
+           let arrayJson = String(data: data, encoding: .utf8),
+           arrayJson.count >= 2,
+           arrayJson.first == "[",
+           arrayJson.last == "]" {
+            return String(arrayJson.dropFirst().dropLast())
+        }
+        var escaped = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"": escaped += "\\\""
+            case "\\": escaped += "\\\\"
+            case "\n": escaped += "\\n"
+            case "\r": escaped += "\\r"
+            case "\t": escaped += "\\t"
+            case "\u{08}": escaped += "\\b"
+            case "\u{0C}": escaped += "\\f"
+            default:
+                if scalar.value < 0x20 {
+                    escaped += String(format: "\\u%04x", scalar.value)
+                } else {
+                    escaped.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        escaped += "\""
+        return escaped
     }
 
     nonisolated private static func detectLocalIPv4() -> String? {

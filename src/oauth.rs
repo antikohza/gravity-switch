@@ -14,27 +14,110 @@ pub const GOOGLE_USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v2
 pub const ANTIGRAVITY_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
 pub const DEFAULT_EXPIRY_SKEW_SECS: i64 = 300;
 
-fn read_env_file_value(key: &str) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home)
-        .join(".gravity-switch")
-        .join("oauth.env");
-    let content = std::fs::read_to_string(path).ok()?;
+fn parse_env_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let val = if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &trimmed[quote.len_utf8()..];
+        let mut inner = String::new();
+        let mut end = None;
+        let mut escaped = false;
+        for (i, ch) in rest.char_indices() {
+            if quote == '"' && escaped {
+                if ch == '"' || ch == '\\' {
+                    inner.push(ch);
+                } else {
+                    inner.push('\\');
+                    inner.push(ch);
+                }
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                end = Some(i);
+                break;
+            }
+            inner.push(ch);
+        }
+        let end_idx = end?;
+        let trailing = rest[end_idx + quote.len_utf8()..].trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        inner
+    } else {
+        let mut cut = trimmed.len();
+        let mut prev_ws = false;
+        for (i, ch) in trimmed.char_indices() {
+            if ch == '#' && prev_ws {
+                cut = i;
+                break;
+            }
+            prev_ws = ch.is_ascii_whitespace();
+        }
+        trimmed[..cut].trim().to_string()
+    };
+
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_env_file_value(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == key {
-                let val = v.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    return Some(val.to_string());
+            let trimmed_key = k.trim();
+            let normalized_key = trimmed_key
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+                .map(str::trim)
+                .unwrap_or(trimmed_key);
+            if normalized_key == key {
+                if let Some(val) = parse_env_value(v) {
+                    return Some(val);
                 }
             }
         }
     }
     None
+}
+
+fn read_env_file_value(key: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = std::path::PathBuf::from(home)
+        .join(".gravity-switch")
+        .join("oauth.env");
+    let content = std::fs::read_to_string(path).ok()?;
+    parse_env_file_value(&content, key)
+}
+
+fn resolve_oauth_client_key() -> Option<String> {
+    if let Ok(val) = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_KEY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(val) = option_env!("ANTIGRAVITY_OAUTH_CLIENT_KEY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    read_env_file_value("ANTIGRAVITY_OAUTH_CLIENT_KEY")
 }
 
 pub fn resolve_client_id() -> Result<String> {
@@ -274,14 +357,17 @@ pub(crate) fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(crate) fn build_google_auth_url(redirect_uri: &str, state: &str) -> String {
-    let client_id = resolve_client_id().unwrap_or_default();
+pub(crate) fn build_google_auth_url_with_client_id(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+) -> String {
     let params = [
         ("access_type", "offline"),
         ("prompt", "consent"),
         ("include_granted_scopes", "true"),
         ("response_type", "code"),
-        ("client_id", client_id.as_str()),
+        ("client_id", client_id),
         ("redirect_uri", redirect_uri),
         ("scope", ANTIGRAVITY_SCOPES),
         ("state", state),
@@ -291,6 +377,12 @@ pub(crate) fn build_google_auth_url(redirect_uri: &str, state: &str) -> String {
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect();
     format!("{GOOGLE_AUTH_ENDPOINT}?{}", query.join("&"))
+}
+
+#[cfg(test)]
+pub(crate) fn build_google_auth_url(redirect_uri: &str, state: &str) -> String {
+    let client_id = resolve_client_id().unwrap_or_default();
+    build_google_auth_url_with_client_id(&client_id, redirect_uri, state)
 }
 
 pub(crate) fn parse_query_params(query: &str) -> std::collections::HashMap<String, String> {
@@ -436,7 +528,28 @@ pub async fn login_with_google_loopback(
     timeout_secs: u64,
     open_browser: bool,
 ) -> Result<(String, Option<String>, Option<String>, TokenData)> {
+    login_with_google_loopback_checked(
+        client,
+        timeout_secs,
+        open_browser,
+        resolve_client_id(),
+        resolve_client_secret(),
+    )
+    .await
+}
+
+async fn login_with_google_loopback_checked(
+    client: &reqwest::Client,
+    timeout_secs: u64,
+    open_browser: bool,
+    client_id: Result<String>,
+    client_secret: Result<String>,
+) -> Result<(String, Option<String>, Option<String>, TokenData)> {
     use tokio::net::TcpListener;
+
+    // Validate OAuth client credentials upfront before binding the loopback listener or opening a browser.
+    let client_id = client_id?;
+    let client_secret = client_secret?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -444,7 +557,7 @@ pub async fn login_with_google_loopback(
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/oauth-callback");
     let state = random_hex_16();
-    let auth_url = build_google_auth_url(&redirect_uri, &state);
+    let auth_url = build_google_auth_url_with_client_id(&client_id, &redirect_uri, &state);
 
     eprintln!("Google OAuth URL: {auth_url}");
     if open_browser {
@@ -474,8 +587,6 @@ pub async fn login_with_google_loopback(
     .map_err(|_| anyhow!("Timed out waiting for Google OAuth callback after {timeout_secs}s"))??;
 
     // Exchange authorization code for tokens.
-    let client_id = resolve_client_id()?;
-    let client_secret = resolve_client_secret()?;
     let form = [
         ("grant_type", "authorization_code"),
         ("client_id", client_id.as_str()),
@@ -543,10 +654,12 @@ pub async fn login_with_google_loopback(
         project_id: None,
         extra: serde_json::Map::new(),
     };
-    token.extra.insert(
-        "oauth_client_key".to_string(),
-        serde_json::json!("antigravity_enterprise"),
-    );
+    if let Some(client_key) = resolve_oauth_client_key() {
+        token
+            .extra
+            .entry("oauth_client_key".to_string())
+            .or_insert_with(|| serde_json::json!(client_key));
+    }
 
     Ok((userinfo.email, userinfo.name, userinfo.picture, token))
 }
@@ -604,11 +717,17 @@ mod tests {
         .await;
 
         let client = reqwest::Client::new();
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "oauth_client_key".to_string(),
+            serde_json::json!("custom-client"),
+        );
         let token = TokenData {
             access_token: "ya29.old".to_string(),
             refresh_token: "1//keep-me".to_string(),
             expiry_timestamp: Some(Utc::now().timestamp() - 10),
             email: Some("user@example.com".to_string()),
+            extra,
             ..Default::default()
         };
 
@@ -621,6 +740,10 @@ mod tests {
         assert_eq!(out.id_token.as_deref(), Some("eyJ.new"));
         assert_eq!(out.email.as_deref(), Some("user@example.com"));
         assert_eq!(out.expires_in, Some(3599));
+        assert_eq!(
+            out.extra.get("oauth_client_key").and_then(|v| v.as_str()),
+            Some("custom-client")
+        );
         assert!(out.expiry_timestamp.unwrap() > Utc::now().timestamp() + 3000);
     }
 
@@ -744,5 +867,71 @@ mod tests {
 
         let code = server.await.unwrap();
         assert_eq!(code, "fresh_code");
+    }
+
+    #[test]
+    fn parses_env_file_export_quotes_and_inline_comments() {
+        let env_dq = r#"
+# export ANTIGRAVITY_CLIENT_ID="commented-out"
+export ANTIGRAVITY_CLIENT_ID="cid-123" # inline comment
+"#;
+        assert_eq!(
+            parse_env_file_value(env_dq, "ANTIGRAVITY_CLIENT_ID").as_deref(),
+            Some("cid-123")
+        );
+
+        assert_eq!(
+            parse_env_file_value("export   KEY='val#keep' # comment", "KEY").as_deref(),
+            Some("val#keep")
+        );
+        assert_eq!(
+            parse_env_file_value("export\tKEY=\"val\\\"esc\" # trailing", "KEY").as_deref(),
+            Some("val\"esc")
+        );
+        assert_eq!(
+            parse_env_file_value("KEY=plain # trailing comment", "KEY").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            parse_env_file_value("KEY=plain#keep # trailing comment", "KEY").as_deref(),
+            Some("plain#keep")
+        );
+        assert_eq!(
+            parse_env_file_value("KEY=plain\t#comment", "KEY").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(parse_env_file_value("KEY=# only comment", "KEY"), None);
+        assert_eq!(parse_env_file_value("KEY=\"\" # empty", "KEY"), None);
+        assert_eq!(parse_env_file_value("exportKEY=\"wrong\"", "KEY"), None);
+        assert_eq!(parse_env_file_value("KEY=\"val\"junk", "KEY"), None);
+    }
+
+    #[tokio::test]
+    async fn loopback_login_fails_early_when_credentials_missing() {
+        let client = reqwest::Client::new();
+
+        let err_id = login_with_google_loopback_checked(
+            &client,
+            60,
+            true,
+            Err(anyhow!("Missing ANTIGRAVITY_CLIENT_ID")),
+            Ok("secret-ok".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_id.to_string().contains("Missing ANTIGRAVITY_CLIENT_ID"));
+
+        let err_secret = login_with_google_loopback_checked(
+            &client,
+            60,
+            true,
+            Ok("id-ok".to_string()),
+            Err(anyhow!("Missing ANTIGRAVITY_CLIENT_SECRET")),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_secret
+            .to_string()
+            .contains("Missing ANTIGRAVITY_CLIENT_SECRET"));
     }
 }

@@ -173,17 +173,104 @@ fn strip_unsupported_schema_keys(val: &Value) -> Value {
             for (k, v) in map {
                 if matches!(
                     k.as_str(),
-                    "$schema" | "additionalProperties" | "$defs" | "definitions" | "$id"
+                    "$schema"
+                        | "additionalProperties"
+                        | "$defs"
+                        | "definitions"
+                        | "$id"
+                        | "$ref"
+                        | "anyOf"
+                        | "oneOf"
+                        | "allOf"
+                        | "default"
+                        | "const"
+                        | "patternProperties"
+                        | "exclusiveMinimum"
+                        | "exclusiveMaximum"
                 ) {
                     continue;
                 }
+                if k == "properties" {
+                    if let Value::Object(props) = v {
+                        let mut clean_props = Map::new();
+                        for (prop_name, prop_schema) in props {
+                            clean_props
+                                .insert(prop_name.clone(), strip_unsupported_schema_keys(prop_schema));
+                        }
+                        out.insert(k.clone(), Value::Object(clean_props));
+                        continue;
+                    }
+                }
                 out.insert(k.clone(), strip_unsupported_schema_keys(v));
+            }
+            if !out.contains_key("type") {
+                if let Some(branches) = map
+                    .get("anyOf")
+                    .or_else(|| map.get("oneOf"))
+                    .and_then(|v| v.as_array())
+                {
+                    for branch in branches {
+                        let Some(bo) = branch.as_object() else {
+                            continue;
+                        };
+                        if bo.get("type").and_then(|v| v.as_str()) == Some("null") {
+                            continue;
+                        }
+                        let sanitized = strip_unsupported_schema_keys(branch);
+                        if let Value::Object(so) = sanitized {
+                            let has_schema_shape = so.contains_key("type")
+                                || so.contains_key("properties")
+                                || so.contains_key("items")
+                                || so.contains_key("enum");
+                            if has_schema_shape {
+                                for (bk, bv) in so {
+                                    out.entry(bk).or_insert(bv);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(strip_unsupported_schema_keys).collect()),
         other => other.clone(),
     }
+}
+
+fn push_content(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = contents.last_mut() {
+        if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+            if let Some(existing) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
+                existing.append(&mut parts);
+                return;
+            }
+        }
+    }
+    contents.push(json!({ "role": role, "parts": parts }));
+}
+
+fn extract_inline_data_markdown(part: &Value) -> Option<String> {
+    let inline = part
+        .get("inlineData")
+        .or_else(|| part.get("inline_data"))
+        .and_then(|v| v.as_object())?;
+    let data = inline.get("data").and_then(|v| v.as_str())?.trim();
+    if data.is_empty() {
+        return None;
+    }
+    let mime = inline
+        .get("mimeType")
+        .or_else(|| inline.get("mime_type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png");
+    Some(format!("![image](data:{mime};base64,{data})"))
 }
 
 fn wrap_cloudcode_envelope(
@@ -324,9 +411,7 @@ pub fn openai_to_cloudcode(req: &Value, project_id: &str, model: &str) -> Result
                     .get("content")
                     .map(openai_content_to_parts)
                     .unwrap_or_default();
-                if !parts.is_empty() {
-                    contents.push(json!({ "role": "user", "parts": parts }));
-                }
+                push_content(&mut contents, "user", parts);
             }
             "assistant" => {
                 let mut parts = Vec::new();
@@ -364,9 +449,7 @@ pub fn openai_to_cloudcode(req: &Value, project_id: &str, model: &str) -> Result
                         parts.push(json!({ "functionCall": Value::Object(fc) }));
                     }
                 }
-                if !parts.is_empty() {
-                    contents.push(json!({ "role": "model", "parts": parts }));
-                }
+                push_content(&mut contents, "model", parts);
             }
             "tool" => {
                 let call_id = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -385,10 +468,11 @@ pub fn openai_to_cloudcode(req: &Value, project_id: &str, model: &str) -> Result
                 }
                 fr.insert("name".to_string(), Value::String(name));
                 fr.insert("response".to_string(), parsed_resp);
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "functionResponse": Value::Object(fr) }]
-                }));
+                push_content(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "functionResponse": Value::Object(fr) })],
+                );
             }
             _ => {}
         }
@@ -544,6 +628,11 @@ pub fn cloudcode_to_openai(resp: &Value, model: &str, req_id: &str) -> Value {
                         "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string())
                     }
                 }));
+            } else if let Some(md) = extract_inline_data_markdown(part) {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&md);
             } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                 text.push_str(t);
             }
@@ -685,6 +774,8 @@ pub fn cloudcode_sse_frame_to_openai_chunks(
                         }
                     }]),
                 );
+            } else if let Some(md) = extract_inline_data_markdown(part) {
+                delta.insert("content".to_string(), Value::String(md));
             } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                 if !t.is_empty() {
                     delta.insert("content".to_string(), Value::String(t.to_string()));
@@ -907,9 +998,7 @@ pub fn anthropic_to_cloudcode(req: &Value, project_id: &str, model: &str) -> Res
             .get("content")
             .map(|c| anthropic_content_to_parts(c, &mut tool_id_to_name))
             .unwrap_or_default();
-        if !parts.is_empty() {
-            contents.push(json!({ "role": role, "parts": parts }));
-        }
+        push_content(&mut contents, role, parts);
     }
     inner.insert("contents".to_string(), Value::Array(contents));
 
@@ -1051,6 +1140,8 @@ pub fn cloudcode_to_anthropic(resp: &Value, model: &str, req_id: &str) -> Value 
                     blk.insert("signature".to_string(), Value::String(s.to_string()));
                 }
                 content_blocks.push(Value::Object(blk));
+            } else if let Some(md) = extract_inline_data_markdown(part) {
+                content_blocks.push(json!({ "type": "text", "text": md }));
             } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                 if !t.is_empty() {
                     content_blocks.push(json!({ "type": "text", "text": t }));
@@ -1260,6 +1351,29 @@ pub fn cloudcode_sse_frame_to_anthropic_events(
                     }),
                 ));
                 close_open_anthropic_block(state, &mut events);
+            } else if let Some(md) = extract_inline_data_markdown(part) {
+                if state.open_block_kind.as_deref() != Some("text") {
+                    close_open_anthropic_block(state, &mut events);
+                    let idx = state.next_block_idx;
+                    state.open_block_kind = Some("text".to_string());
+                    events.push((
+                        "content_block_start".to_string(),
+                        json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": { "type": "text", "text": "" }
+                        }),
+                    ));
+                }
+                let idx = state.next_block_idx;
+                events.push((
+                    "content_block_delta".to_string(),
+                    json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "text_delta", "text": md }
+                    }),
+                ));
             } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                 if !t.is_empty() {
                     if state.open_block_kind.as_deref() != Some("text") {
@@ -1596,5 +1710,219 @@ mod tests {
         assert!(live.contains(&"gemini-3-flash".to_string()));
         assert!(live.contains(&"gemini-nano-banana-3".to_string()));
         assert!(!live.iter().any(|m| m.contains("disabled")));
+    }
+
+    #[test]
+    fn merges_consecutive_same_role_and_parallel_tool_responses() {
+        assert_eq!(default_model_ids().len(), 12);
+
+        let oa_req = json!({
+            "model": "gemini-3-flash",
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "user", "content": "second"},
+                {"role": "assistant", "content": "checking"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{\"x\":1}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{\"y\":2}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "{\"ok\":1}"},
+                {"role": "tool", "tool_call_id": "c2", "content": "{\"ok\":2}"},
+                {"role": "user", "content": "thanks"}
+            ]
+        });
+        let oa_env = openai_to_cloudcode(&oa_req, "p1", "gemini-3-flash").unwrap();
+        let oa_contents = oa_env["request"]["contents"].as_array().unwrap();
+        assert_eq!(oa_contents.len(), 3);
+        assert_eq!(oa_contents[0]["role"], "user");
+        assert_eq!(oa_contents[0]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(oa_contents[1]["role"], "model");
+        assert_eq!(oa_contents[1]["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(oa_contents[2]["role"], "user");
+        assert_eq!(oa_contents[2]["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(oa_contents[2]["parts"][0]["functionResponse"]["name"], "a");
+        assert_eq!(oa_contents[2]["parts"][1]["functionResponse"]["name"], "b");
+        assert_eq!(oa_contents[2]["parts"][2]["text"], "thanks");
+
+        for pair in oa_contents.windows(2) {
+            assert_ne!(pair[0]["role"], pair[1]["role"]);
+        }
+
+        let ant_req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "u1"},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "lookup", "input": {"k": "v"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": "res1"}
+                ]},
+                {"role": "user", "content": "follow up"}
+            ]
+        });
+        let ant_env = anthropic_to_cloudcode(&ant_req, "p2", "claude-sonnet-4-6-thinking").unwrap();
+        let ant_contents = ant_env["request"]["contents"].as_array().unwrap();
+        assert_eq!(ant_contents.len(), 3);
+        assert_eq!(ant_contents[0]["role"], "user");
+        assert_eq!(ant_contents[0]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(ant_contents[1]["role"], "model");
+        assert_eq!(ant_contents[1]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(ant_contents[2]["role"], "user");
+        assert_eq!(ant_contents[2]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(ant_contents[2]["parts"][0]["functionResponse"]["name"], "lookup");
+        assert_eq!(ant_contents[2]["parts"][1]["text"], "follow up");
+    }
+
+    #[test]
+    fn converts_inline_data_images_to_markdown_for_openai_and_anthropic() {
+        let standalone = json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"inlineData": {"mimeType": "image/jpeg", "data": "QUJD"}}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 10}
+            }
+        });
+        let oa = cloudcode_to_openai(&standalone, "gemini-nano-banana-3", "img1");
+        assert_eq!(
+            oa["choices"][0]["message"]["content"],
+            "![image](data:image/jpeg;base64,QUJD)"
+        );
+
+        let mixed = json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "Here is your cat:"},
+                            {"inline_data": {"mime_type": "image/png", "data": "iVBORw=="}},
+                            {"inlineData": {"mimeType": "image/png", "data": "   "}}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            }
+        });
+        let oa_mixed = cloudcode_to_openai(&mixed, "gemini-3.1-flash-image", "img2");
+        assert_eq!(
+            oa_mixed["choices"][0]["message"]["content"],
+            "Here is your cat:\n\n![image](data:image/png;base64,iVBORw==)"
+        );
+
+        let mut oa_st = OpenAiStreamState::new("img3".to_string(), "gemini-nano-banana-3".to_string());
+        let chunks = cloudcode_sse_frame_to_openai_chunks(&standalone, &mut oa_st);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"]["content"],
+            "![image](data:image/jpeg;base64,QUJD)"
+        );
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+
+        let ant = cloudcode_to_anthropic(&standalone, "gemini-nano-banana-3", "img4");
+        assert_eq!(ant["content"][0]["type"], "text");
+        assert_eq!(ant["content"][0]["text"], "![image](data:image/jpeg;base64,QUJD)");
+
+        let mut ant_st =
+            AnthropicStreamState::new("img5".to_string(), "gemini-nano-banana-3".to_string());
+        let evs = cloudcode_sse_frame_to_anthropic_events(&standalone, &mut ant_st);
+        assert!(evs.iter().any(|(kind, payload)| {
+            kind == "content_block_delta"
+                && payload["delta"]["text"] == "![image](data:image/jpeg;base64,QUJD)"
+        }));
+    }
+
+    #[test]
+    fn strips_extended_schema_keys_and_unwraps_any_of_one_of() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"Foo": {"type": "string"}},
+            "definitions": {"Bar": {"type": "number"}},
+            "$id": "tool-schema",
+            "additionalProperties": false,
+            "patternProperties": {"^x-": {"type": "string"}},
+            "allOf": [{"type": "object"}],
+            "type": "object",
+            "properties": {
+                "count": {
+                    "description": "Item count",
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 100, "default": 5}
+                    ]
+                },
+                "payload": {
+                    "oneOf": [
+                        {"$ref": "#/$defs/Foo"},
+                        {"type": "null"},
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "mode": {"type": "string", "const": "fast"}
+                            }
+                        }
+                    ]
+                },
+                "only_null_or_ref": {
+                    "anyOf": [{"$ref": "#/$defs/Foo"}, {"type": "null"}]
+                },
+                "default": {
+                    "type": "string",
+                    "default": "fallback"
+                },
+                "const": {
+                    "type": "string",
+                    "const": "fixed"
+                }
+            }
+        });
+
+        let cleaned = strip_unsupported_schema_keys(&schema);
+        for banned in [
+            "$schema",
+            "$defs",
+            "definitions",
+            "$id",
+            "additionalProperties",
+            "patternProperties",
+            "allOf",
+        ] {
+            assert!(cleaned.get(banned).is_none(), "expected {banned} stripped");
+        }
+
+        let count = &cleaned["properties"]["count"];
+        assert_eq!(count["description"], "Item count");
+        assert_eq!(count["type"], "integer");
+        assert!(count.get("anyOf").is_none());
+        assert!(count.get("exclusiveMinimum").is_none());
+        assert!(count.get("exclusiveMaximum").is_none());
+        assert!(count.get("default").is_none());
+
+        let payload = &cleaned["properties"]["payload"];
+        assert_eq!(payload["type"], "object");
+        assert!(payload.get("oneOf").is_none());
+        assert!(payload.get("additionalProperties").is_none());
+        assert_eq!(payload["properties"]["mode"]["type"], "string");
+        assert!(payload["properties"]["mode"].get("const").is_none());
+
+        let only_null_or_ref = &cleaned["properties"]["only_null_or_ref"];
+        assert!(only_null_or_ref.get("anyOf").is_none());
+        assert!(only_null_or_ref.get("type").is_none());
+
+        // Real property names "default" and "const" stay intact; their keyword values are stripped.
+        assert_eq!(cleaned["properties"]["default"]["type"], "string");
+        assert!(cleaned["properties"]["default"].get("default").is_none());
+        assert_eq!(cleaned["properties"]["const"]["type"], "string");
+        assert!(cleaned["properties"]["const"].get("const").is_none());
     }
 }

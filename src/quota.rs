@@ -67,6 +67,7 @@ struct LoadCodeAssistResponse {
 struct HttpApiError {
     status: u16,
     body: String,
+    retry_after_secs: Option<u64>,
 }
 
 impl std::fmt::Display for HttpApiError {
@@ -363,7 +364,7 @@ pub(crate) async fn poll_account_with_config(
                 first_rpc_err = Some(err.to_string());
             }
             if let Some(http_err) = err.downcast_ref::<HttpApiError>() {
-                if let Some((st, reason)) = classify_http_error(http_err.status, &http_err.body) {
+                if let Some((st, reason)) = classify_http_api_error(http_err) {
                     if st == AccountStatus::Forbidden {
                         snapshot.is_forbidden = Some(true);
                     }
@@ -377,11 +378,9 @@ pub(crate) async fn poll_account_with_config(
     match models_res {
         Ok(val) => {
             any_rpc_ok = true;
-            if let Some(map) = val.get("models").and_then(|v| v.as_object()) {
-                let ids: Vec<String> = map.keys().cloned().collect();
-                if !ids.is_empty() {
-                    crate::proxy_translate::update_live_models(ids);
-                }
+            let ids = extract_live_model_ids(&val);
+            if !ids.is_empty() {
+                crate::proxy_translate::update_live_models(ids);
             }
             let parsed_models = pre_parsed_models
                 .take()
@@ -394,20 +393,9 @@ pub(crate) async fn poll_account_with_config(
             if first_rpc_err.is_none() {
                 first_rpc_err = Some(err.to_string());
             }
-            // Clear stale summary percentages so old DB values never masquerade as fresh.
-            snapshot.quota_groups.clear();
-            snapshot.gemini_5h_pct = None;
-            snapshot.gemini_weekly_pct = None;
-            snapshot.claude_5h_pct = None;
-            snapshot.claude_weekly_pct = None;
-            snapshot.gemini_5h_reset = None;
-            snapshot.gemini_weekly_reset = None;
-            snapshot.claude_5h_reset = None;
-            snapshot.claude_weekly_reset = None;
             if blocked_status.is_none() {
                 if let Some(http_err) = err.downcast_ref::<HttpApiError>() {
-                    if let Some((st, reason)) = classify_http_error(http_err.status, &http_err.body)
-                    {
+                    if let Some((st, reason)) = classify_http_api_error(http_err) {
                         blocked_status = Some((st, reason));
                     }
                 }
@@ -452,8 +440,7 @@ pub(crate) async fn poll_account_with_config(
             snapshot.claude_weekly_reset = None;
             if blocked_status.is_none() {
                 if let Some(http_err) = err.downcast_ref::<HttpApiError>() {
-                    if let Some((st, reason)) = classify_http_error(http_err.status, &http_err.body)
-                    {
+                    if let Some((st, reason)) = classify_http_api_error(http_err) {
                         blocked_status = Some((st, reason));
                     }
                 }
@@ -561,12 +548,18 @@ async fn post_json(
         .with_context(|| format!("POST {}", url))?;
 
     let status = resp.status().as_u16();
+    let retry_after_secs = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_secs);
     let text = resp.text().await.unwrap_or_default();
 
     if !(200..300).contains(&status) {
         return Err(anyhow::Error::new(HttpApiError {
             status,
             body: truncate_utf8(&text, MAX_ERROR_BODY_BYTES),
+            retry_after_secs,
         }));
     }
 
@@ -575,18 +568,31 @@ async fn post_json(
     Ok(val)
 }
 
-fn classify_http_error(status: u16, body: &str) -> Option<(AccountStatus, String)> {
-    let upper = body.to_ascii_uppercase();
+pub(crate) fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|s| s.clamp(1, 60))
+}
+
+fn classify_http_api_error(err: &HttpApiError) -> Option<(AccountStatus, String)> {
+    let upper = err.body.to_ascii_uppercase();
     if upper.contains("VALIDATION_REQUIRED") {
         return Some((
             AccountStatus::ValidationRequired,
             "VALIDATION_REQUIRED".to_string(),
         ));
     }
-    match status {
+    match err.status {
         401 => Some((AccountStatus::Expired, "HTTP 401 Unauthorized".to_string())),
         403 => Some((AccountStatus::Forbidden, "HTTP 403 Forbidden".to_string())),
-        429 => Some((AccountStatus::RateLimited, "HTTP 429 Rate Limited".to_string())),
+        429 => {
+            let reason = match err.retry_after_secs {
+                Some(secs) => format!("HTTP 429 Rate Limited (retry after {secs}s)"),
+                None => "HTTP 429 Rate Limited".to_string(),
+            };
+            Some((AccountStatus::RateLimited, reason))
+        }
         _ => None,
     }
 }
@@ -696,6 +702,20 @@ pub(crate) fn parse_quota_groups(val: &Value) -> Vec<QuotaGroup> {
                 extra: Map::new(),
             })
         })
+        .collect()
+}
+
+pub(crate) fn extract_live_model_ids(val: &Value) -> Vec<String> {
+    let Some(map) = val.get("models").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(k, v)| {
+            !k.to_ascii_lowercase().contains("disabled")
+                && v.get("isExhausted").and_then(|x| x.as_bool()) != Some(true)
+                && v.get("recommended").and_then(|x| x.as_bool()) != Some(false)
+        })
+        .map(|(k, _)| k.clone())
         .collect()
 }
 
@@ -1401,5 +1421,113 @@ mod tests {
         let emails: Vec<&str> = polled.iter().map(|a| a.email.as_str()).collect();
         let expected: Vec<String> = (0..8).map(|i| format!("user{i}@example.com")).collect();
         assert_eq!(emails, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn models_rpc_failure_preserves_summary_quotas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.contains("loadCodeAssist") {
+                        ("200 OK", r#"{"paidTier":{"id":"g1-pro-tier"}}"#)
+                    } else if req.contains("fetchAvailableModels") {
+                        ("500 Internal Server Error", "models down")
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.75},{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.85}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","window":"5h","remainingFraction":0.9},{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.95}]}]}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{}", addr);
+        let cfg = EndpointConfig {
+            primary_base: base.clone(),
+            fallback_base: base,
+        };
+        let client = reqwest::Client::new();
+        let mut acc = dummy_account();
+        acc.token.project_id = Some("cached-proj".to_string());
+
+        let polled = poll_account_with_config(&client, &acc, &cfg, false).await;
+        assert_eq!(polled.status, AccountStatus::Ready);
+        assert_eq!(polled.gemini_5h(), Some(75.0));
+        assert_eq!(polled.gemini_weekly(), Some(85.0));
+        assert_eq!(polled.claude_5h(), Some(90.0));
+        assert_eq!(polled.claude_weekly(), Some(95.0));
+    }
+
+    #[tokio::test]
+    async fn parses_retry_after_header_on_429() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "rate limited";
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{}", addr);
+        let cfg = EndpointConfig {
+            primary_base: base.clone(),
+            fallback_base: base,
+        };
+        let client = reqwest::Client::new();
+        let mut acc = dummy_account();
+        acc.token.project_id = Some("cached-proj".to_string());
+
+        let polled = poll_account_with_config(&client, &acc, &cfg, false).await;
+        assert_eq!(polled.status, AccountStatus::RateLimited);
+        assert_eq!(
+            polled.status_reason.as_deref(),
+            Some("HTTP 429 Rate Limited (retry after 60s)")
+        );
+    }
+
+    #[test]
+    fn filters_exhausted_and_non_recommended_models_from_live_cache() {
+        let val = json!({
+            "models": {
+                "gemini-3-flash": {"displayName": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.9}},
+                "exhausted-model": {"displayName": "Exhausted", "isExhausted": true, "quotaInfo": {"remainingFraction": 0.0}},
+                "hidden-model": {"displayName": "Hidden", "recommended": false, "quotaInfo": {"remainingFraction": 0.9}},
+                "some-disabled-model": {"displayName": "Disabled", "quotaInfo": {"remainingFraction": 0.9}}
+            }
+        });
+        let ids = extract_live_model_ids(&val);
+        assert!(ids.contains(&"gemini-3-flash".to_string()));
+        assert!(!ids.contains(&"exhausted-model".to_string()));
+        assert!(!ids.contains(&"hidden-model".to_string()));
+        assert!(!ids.contains(&"some-disabled-model".to_string()));
     }
 }

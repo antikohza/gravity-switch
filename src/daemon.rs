@@ -91,51 +91,27 @@ pub fn should_auto_switch(
         if q.is_forbidden.unwrap_or(false) {
             return Some("FORBIDDEN".to_string());
         }
-        match family {
-            WatchFamily::Gemini => {
-                if let Some(g5) = q.gemini_5h_pct {
-                    if g5 <= threshold_pct {
-                        return Some(format!("Gemini 5h quota {g5:.1}% <= {threshold_pct:.1}%"));
-                    }
-                }
-                if let Some(gw) = q.gemini_weekly_pct {
-                    if gw <= threshold_pct {
-                        return Some(format!("Gemini weekly quota {gw:.1}% <= {threshold_pct:.1}%"));
-                    }
+        if matches!(family, WatchFamily::Gemini | WatchFamily::Both) {
+            if let Some(g5) = q.gemini_5h_pct {
+                if g5 <= threshold_pct {
+                    return Some(format!("Gemini 5h quota {g5:.1}% <= {threshold_pct:.1}%"));
                 }
             }
-            WatchFamily::Claude => {
-                if let Some(c5) = q.claude_5h_pct {
-                    if c5 <= threshold_pct {
-                        return Some(format!("Claude 5h quota {c5:.1}% <= {threshold_pct:.1}%"));
-                    }
-                }
-                if let Some(cw) = q.claude_weekly_pct {
-                    if cw <= threshold_pct {
-                        return Some(format!("Claude weekly quota {cw:.1}% <= {threshold_pct:.1}%"));
-                    }
+            if let Some(gw) = q.gemini_weekly_pct {
+                if gw <= threshold_pct {
+                    return Some(format!("Gemini weekly quota {gw:.1}% <= {threshold_pct:.1}%"));
                 }
             }
-            WatchFamily::Both => {
-                if let Some(g5) = q.gemini_5h_pct {
-                    if g5 <= threshold_pct {
-                        return Some(format!("Gemini 5h quota {g5:.1}% <= {threshold_pct:.1}%"));
-                    }
+        }
+        if matches!(family, WatchFamily::Claude | WatchFamily::Both) {
+            if let Some(c5) = q.claude_5h_pct {
+                if c5 <= threshold_pct {
+                    return Some(format!("Claude 5h quota {c5:.1}% <= {threshold_pct:.1}%"));
                 }
-                if let Some(gw) = q.gemini_weekly_pct {
-                    if gw <= threshold_pct {
-                        return Some(format!("Gemini weekly quota {gw:.1}% <= {threshold_pct:.1}%"));
-                    }
-                }
-                if let Some(c5) = q.claude_5h_pct {
-                    if c5 <= threshold_pct {
-                        return Some(format!("Claude 5h quota {c5:.1}% <= {threshold_pct:.1}%"));
-                    }
-                }
-                if let Some(cw) = q.claude_weekly_pct {
-                    if cw <= threshold_pct {
-                        return Some(format!("Claude weekly quota {cw:.1}% <= {threshold_pct:.1}%"));
-                    }
+            }
+            if let Some(cw) = q.claude_weekly_pct {
+                if cw <= threshold_pct {
+                    return Some(format!("Claude weekly quota {cw:.1}% <= {threshold_pct:.1}%"));
                 }
             }
         }
@@ -357,7 +333,6 @@ async fn perform_switch(
             }
             if let Err(e) = db::set_active_account(db_path, &updated_account.id) {
                 eprintln!("[{ts}] Switch succeeded on disk/keychain, but DB active update failed: {e}");
-                return false;
             }
             eprintln!(
                 "[{ts}] Switched to {} in {}ms ({})",
@@ -370,6 +345,83 @@ async fn perform_switch(
             false
         }
     }
+}
+
+fn apply_active_email_override(accounts: &mut [Account], app_email: Option<&str>) {
+    let Some(email) = app_email.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let found = accounts
+        .iter()
+        .any(|a| a.email.eq_ignore_ascii_case(email));
+    for a in accounts {
+        a.is_active = found && a.email.eq_ignore_ascii_case(email);
+    }
+}
+
+fn prune_and_build_excluded_emails(
+    accounts: &[Account],
+    failed_cooldowns: &mut HashMap<String, Instant>,
+    drained_cooldowns: &mut HashMap<String, Instant>,
+) -> Vec<String> {
+    let now = Instant::now();
+    failed_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < FAILED_COOLDOWN_SECS);
+    drained_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < DRAINED_COOLDOWN_SECS);
+
+    let mut excluded_emails: Vec<String> = drained_cooldowns.keys().cloned().collect();
+    for acc in accounts {
+        if failed_cooldowns.contains_key(&acc.id) {
+            excluded_emails.push(acc.email.clone());
+        }
+    }
+    excluded_emails
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn switch_to_best_from_pool(
+    client: &reqwest::Client,
+    db_path: &Path,
+    pool: &[Account],
+    active: &Account,
+    config: &DaemonConfig,
+    failed_cooldowns: &mut HashMap<String, Instant>,
+    drained_cooldowns: &mut HashMap<String, Instant>,
+    excluded_emails: &mut Vec<String>,
+    reason: &str,
+) -> bool {
+    while let Some(best) = pick_best_candidate_with_strategy(
+        pool,
+        Some(&active.id),
+        config.prefer_pro,
+        config.switch_threshold_pct,
+        config.watch_family,
+        SwitchStrategy::HighestQuota,
+        excluded_emails,
+    ) {
+        if perform_switch(
+            client,
+            db_path,
+            Some(&active.email),
+            best,
+            config.auto_resume,
+            config.watch_family,
+            reason,
+        )
+        .await
+        {
+            drained_cooldowns.insert(active.email.to_ascii_lowercase(), Instant::now());
+            return true;
+        }
+        failed_cooldowns.insert(best.id.clone(), Instant::now());
+        excluded_emails.push(best.email.clone());
+    }
+
+    let ts = Local::now().format("%H:%M:%S");
+    eprintln!(
+        "[{ts}] Auto-switch needed ({reason}) but no READY {} candidate > {:.1}% found",
+        config.watch_family, config.switch_threshold_pct
+    );
+    false
 }
 
 /// Instant auto-switch:
@@ -387,16 +439,8 @@ async fn try_instant_auto_switch(
     drained_cooldowns: &mut HashMap<String, Instant>,
     reason: &str,
 ) {
-    let now = Instant::now();
-    failed_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < FAILED_COOLDOWN_SECS);
-    drained_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < DRAINED_COOLDOWN_SECS);
-
-    let mut excluded_emails: Vec<String> = drained_cooldowns.keys().cloned().collect();
-    for acc in cached_accounts {
-        if failed_cooldowns.contains_key(&acc.id) {
-            excluded_emails.push(acc.email.clone());
-        }
-    }
+    let mut excluded_emails =
+        prune_and_build_excluded_emails(cached_accounts, failed_cooldowns, drained_cooldowns);
 
     // Fast path: live-verify only the top cached candidate(s).
     while let Some(cand) = pick_best_candidate_with_strategy(
@@ -450,38 +494,24 @@ async fn try_instant_auto_switch(
     let fresh_pool = quota::poll_all_accounts(client, cached_accounts).await;
     let _ = db::save_accounts_batch(db_path, &fresh_pool);
 
-    while let Some(best) = pick_best_candidate_with_strategy(
-        &fresh_pool,
-        Some(&active.id),
-        config.prefer_pro,
-        config.switch_threshold_pct,
-        config.watch_family,
-        SwitchStrategy::HighestQuota,
-        &excluded_emails,
-    ) {
-        if perform_switch(
-            client,
-            db_path,
-            Some(&active.email),
-            best,
-            config.auto_resume,
-            config.watch_family,
-            reason,
-        )
-        .await
-        {
-            drained_cooldowns.insert(active.email.to_ascii_lowercase(), Instant::now());
+    if let Some(current_app_email) = switcher::read_active_email_from_app_storage() {
+        if !current_app_email.eq_ignore_ascii_case(&active.email) {
             return;
         }
-        failed_cooldowns.insert(best.id.clone(), Instant::now());
-        excluded_emails.push(best.email.clone());
     }
 
-    let ts = Local::now().format("%H:%M:%S");
-    eprintln!(
-        "[{ts}] Auto-switch needed ({reason}) but no READY {} candidate > {:.1}% found",
-        config.watch_family, config.switch_threshold_pct
-    );
+    switch_to_best_from_pool(
+        client,
+        db_path,
+        &fresh_pool,
+        active,
+        config,
+        failed_cooldowns,
+        drained_cooldowns,
+        &mut excluded_emails,
+        reason,
+    )
+    .await;
 }
 
 /// Run the background monitor loop:
@@ -536,10 +566,14 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                         continue;
                     }
                 };
-                let updated = quota::poll_all_accounts(&client, &accounts).await;
+                let mut updated = quota::poll_all_accounts(&client, &accounts).await;
                 if let Err(e) = db::save_accounts_batch(&db_path, &updated) {
                     eprintln!("Failed to save pool poll results: {e}");
                 }
+                apply_active_email_override(
+                    &mut updated,
+                    switcher::read_active_email_from_app_storage().as_deref(),
+                );
                 let ready = updated.iter().filter(|a| a.status.is_ready()).count();
                 let blocked = updated.iter().filter(|a| a.status.is_blocked()).count();
                 let ts = Local::now().format("%H:%M:%S");
@@ -552,39 +586,23 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                 if config.auto_switch {
                     if let Some(active) = updated.iter().find(|a| a.is_active) {
                         if let Some(reason) = should_auto_switch(active, config.switch_threshold_pct, config.watch_family) {
-                            let now = Instant::now();
-                            failed_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < FAILED_COOLDOWN_SECS);
-                            drained_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < DRAINED_COOLDOWN_SECS);
-                            let mut excluded_emails: Vec<String> = drained_cooldowns.keys().cloned().collect();
-                            for acc in &updated {
-                                if failed_cooldowns.contains_key(&acc.id) {
-                                    excluded_emails.push(acc.email.clone());
-                                }
-                            }
-                            while let Some(best) = pick_best_candidate_with_strategy(
+                            let mut excluded_emails = prune_and_build_excluded_emails(
                                 &updated,
-                                Some(&active.id),
-                                config.prefer_pro,
-                                config.switch_threshold_pct,
-                                config.watch_family,
-                                SwitchStrategy::HighestQuota,
-                                &excluded_emails,
-                            ) {
-                                if perform_switch(
-                                    &client,
-                                    &db_path,
-                                    Some(&active.email),
-                                    best,
-                                    config.auto_resume,
-                                    config.watch_family,
-                                    &reason,
-                                ).await {
-                                    drained_cooldowns.insert(active.email.to_ascii_lowercase(), Instant::now());
-                                    break;
-                                }
-                                failed_cooldowns.insert(best.id.clone(), Instant::now());
-                                excluded_emails.push(best.email.clone());
-                            }
+                                &mut failed_cooldowns,
+                                &mut drained_cooldowns,
+                            );
+                            switch_to_best_from_pool(
+                                &client,
+                                &db_path,
+                                &updated,
+                                active,
+                                &config,
+                                &mut failed_cooldowns,
+                                &mut drained_cooldowns,
+                                &mut excluded_emails,
+                                &reason,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -597,14 +615,10 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                         continue;
                     }
                 };
-                if let Some(app_email) = switcher::read_active_email_from_app_storage() {
-                    let found = accounts
-                        .iter()
-                        .any(|a| a.email.eq_ignore_ascii_case(&app_email));
-                    for a in &mut accounts {
-                        a.is_active = found && a.email.eq_ignore_ascii_case(&app_email);
-                    }
-                }
+                apply_active_email_override(
+                    &mut accounts,
+                    switcher::read_active_email_from_app_storage().as_deref(),
+                );
                 let Some(active) = accounts.iter().find(|a| a.is_active).cloned() else {
                     continue;
                 };
@@ -625,6 +639,11 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
 
                 if config.auto_switch {
                     if let Some(reason) = should_auto_switch(&polled, config.switch_threshold_pct, config.watch_family) {
+                        if let Some(current_app_email) = switcher::read_active_email_from_app_storage() {
+                            if !current_app_email.eq_ignore_ascii_case(&polled.email) {
+                                continue;
+                            }
+                        }
                         try_instant_auto_switch(
                             &client,
                             &db_path,
@@ -792,5 +811,66 @@ mod tests {
         let guard2 = acquire_daemon_lock(&db_path).unwrap();
         drop(guard2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_active_email_override_syncs_and_handles_missing_or_empty() {
+        let mut stale = make_acc("1", "old@x.com", AccountTier::Pro, AccountStatus::Ready, 0.0, 80.0, 80.0);
+        stale.is_active = true;
+        let fresh = make_acc("2", "new@x.com", AccountTier::Pro, AccountStatus::Ready, 90.0, 90.0, 90.0);
+        let mut accounts = vec![stale, fresh];
+
+        // Case-insensitive override switches active flag away from stale DB entry.
+        apply_active_email_override(&mut accounts, Some("  NEW@X.COM "));
+        assert!(!accounts[0].is_active);
+        assert!(accounts[1].is_active);
+        let active = accounts.iter().find(|a| a.is_active).unwrap();
+        assert!(should_auto_switch(active, 5.0, WatchFamily::Both).is_none());
+
+        // None or blank app_storage email leaves existing DB flags untouched.
+        apply_active_email_override(&mut accounts, None);
+        assert!(accounts[1].is_active);
+        apply_active_email_override(&mut accounts, Some("   "));
+        assert!(accounts[1].is_active);
+
+        // Untracked non-empty email clears all flags so daemon won't falsely switch another account.
+        apply_active_email_override(&mut accounts, Some("untracked@x.com"));
+        assert!(accounts.iter().all(|a| !a.is_active));
+    }
+
+    #[test]
+    fn test_prune_and_build_excluded_emails_expires_and_collects_cooldowns() {
+        let accounts = vec![
+            make_acc("1", "fresh_fail@x.com", AccountTier::Pro, AccountStatus::Ready, 90.0, 90.0, 90.0),
+            make_acc("2", "expired_fail@x.com", AccountTier::Pro, AccountStatus::Ready, 90.0, 90.0, 90.0),
+        ];
+        let now = Instant::now();
+        let mut failed = HashMap::new();
+        failed.insert("1".to_string(), now);
+        failed.insert(
+            "2".to_string(),
+            now.checked_sub(Duration::from_secs(FAILED_COOLDOWN_SECS + 5))
+                .unwrap_or(now),
+        );
+
+        let mut drained = HashMap::new();
+        drained.insert("fresh_drained@x.com".to_string(), now);
+        drained.insert(
+            "expired_drained@x.com".to_string(),
+            now.checked_sub(Duration::from_secs(DRAINED_COOLDOWN_SECS + 5))
+                .unwrap_or(now),
+        );
+
+        let excluded = prune_and_build_excluded_emails(&accounts, &mut failed, &mut drained);
+        assert!(failed.contains_key("1"));
+        assert!(drained.contains_key("fresh_drained@x.com"));
+        assert!(excluded.iter().any(|e| e == "fresh_fail@x.com"));
+        assert!(excluded.iter().any(|e| e == "fresh_drained@x.com"));
+        if now.checked_sub(Duration::from_secs(DRAINED_COOLDOWN_SECS + 5)).is_some() {
+            assert!(!failed.contains_key("2"));
+            assert!(!drained.contains_key("expired_drained@x.com"));
+            assert!(!excluded.iter().any(|e| e == "expired_fail@x.com"));
+            assert!(!excluded.iter().any(|e| e == "expired_drained@x.com"));
+        }
     }
 }

@@ -6,7 +6,35 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<(PathBuf, u64)>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn file_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_inode(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn db_cache_key(path: &Path) -> Option<(PathBuf, u64)> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    file_inode(path).map(|ino| (canon, ino))
+}
+
+fn has_accounts_table(conn: &Connection) -> Result<bool> {
+    match conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts' LIMIT 1",
+        [],
+        |_| Ok(()),
+    ) {
+        Ok(()) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Default path to GravitySwitch's standalone SQLite account database.
 pub fn default_db_path() -> Result<PathBuf> {
@@ -16,7 +44,13 @@ pub fn default_db_path() -> Result<PathBuf> {
     let legacy_path = home_dir
         .join(".antigravity-agent")
         .join("cloud_accounts.db");
-    let _ = migrate_legacy_db_if_needed(&new_path, &legacy_path);
+    if let Err(e) = migrate_legacy_db_if_needed(&new_path, &legacy_path) {
+        eprintln!(
+            "Warning: legacy DB migration {} -> {} failed: {e:#}",
+            legacy_path.display(),
+            new_path.display()
+        );
+    }
     Ok(new_path)
 }
 
@@ -77,12 +111,16 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         .with_context(|| format!("Failed to open SQLite DB at {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
 
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = db_cache_key(path);
     let cache = INITIALIZED_DBS.get_or_init(|| Mutex::new(HashSet::new()));
-    let needs_init = if !existed {
+    let cached = match &key {
+        Some(k) => cache.lock().unwrap().contains(k),
+        None => false,
+    };
+    let needs_init = if !existed || !cached {
         true
     } else {
-        !cache.lock().unwrap().contains(&key)
+        !has_accounts_table(&conn)?
     };
 
     if needs_init {
@@ -137,8 +175,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                  END;",
             )?;
         }
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        cache.lock().unwrap().insert(canon);
+        if let Some(new_key) = db_cache_key(path) {
+            let mut guard = cache.lock().unwrap();
+            guard.retain(|(p, _)| p != &new_key.0);
+            guard.insert(new_key);
+        }
     }
     Ok(conn)
 }
@@ -246,13 +287,14 @@ pub fn load_accounts(path: &Path) -> Result<Vec<Account>> {
     Ok(accounts)
 }
 
-/// Load only the currently active account (`WHERE is_active = 1 LIMIT 1`) without parsing the entire pool.
+/// Load only the currently active account (`WHERE is_active = 1 ORDER BY last_used DESC LIMIT 1`) without parsing the entire pool.
 pub fn load_active_account(path: &Path) -> Result<Option<Account>> {
     let conn = open_db(path)?;
     let mut stmt = conn.prepare(
         "SELECT id, email, token_json, quota_json, status, status_reason, is_active
          FROM accounts
          WHERE is_active = 1
+         ORDER BY last_used DESC
          LIMIT 1",
     )?;
     let mut rows = stmt.query_map([], map_raw_account_row)?;
@@ -263,13 +305,36 @@ pub fn load_active_account(path: &Path) -> Result<Option<Account>> {
     }
 }
 
-/// Count proxy-eligible accounts using SQL without parsing `quota_json`.
+/// Count proxy-eligible accounts using SQL matching `proxy::select_candidates`
+/// (valid JSON object with non-empty `refresh_token`, non-blocked `status`,
+/// and `quota_json` not marked forbidden/blocked).
 pub fn count_eligible_accounts(path: &Path) -> Result<usize> {
     let conn = open_db(path)?;
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM accounts
-         WHERE length(trim(token_json)) > 2
-           AND lower(coalesce(status, 'active')) NOT IN ('validation_required', 'forbidden', 'expired')",
+         WHERE CASE
+                 WHEN json_valid(token_json) THEN
+                   CASE
+                     WHEN json_type(token_json) = 'object'
+                       AND json_type(token_json, '$.refresh_token') = 'text'
+                       THEN length(trim(json_extract(token_json, '$.refresh_token'))) > 0
+                     ELSE 0
+                   END
+                 ELSE 0
+               END = 1
+           AND lower(coalesce(status, 'active'))
+               NOT IN ('validation_required', 'forbidden', 'expired', 'rate_limited')
+           AND CASE
+                 WHEN quota_json IS NOT NULL AND json_valid(quota_json) THEN
+                   CASE
+                     WHEN json_type(quota_json) = 'object'
+                       THEN coalesce(json_extract(quota_json, '$.is_forbidden'), 0) != 1
+                            AND lower(coalesce(json_extract(quota_json, '$.status'), 'unknown'))
+                                NOT IN ('validation_required', 'forbidden', 'expired', 'rate_limited')
+                     ELSE 1
+                   END
+                 ELSE 1
+               END = 1",
         [],
         |r| r.get(0),
     )?;
@@ -830,5 +895,116 @@ mod tests {
         assert!(active.is_active);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    fn cleanup_sqlite_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn test_open_db_reinitializes_after_delete_recreate_and_drop() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "gravity_switch_recreate_{}_{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        cleanup_sqlite_files(&path);
+
+        // First open initializes and caches (path, inode).
+        let tok = TokenData {
+            access_token: "ya29.a".to_string(),
+            refresh_token: "1//a".to_string(),
+            ..Default::default()
+        };
+        upsert_account(&path, "first@example.com", None, None, &tok).unwrap();
+        assert_eq!(load_accounts(&path).unwrap().len(), 1);
+
+        // Externally delete and recreate an empty SQLite file at the same path.
+        cleanup_sqlite_files(&path);
+        let empty = Connection::open(&path).unwrap();
+        drop(empty);
+
+        // Schema must be recreated transparently rather than failing with "no such table: accounts".
+        assert!(load_accounts(&path).unwrap().is_empty());
+        upsert_account(&path, "second@example.com", None, None, &tok).unwrap();
+        assert_eq!(load_accounts(&path).unwrap().len(), 1);
+
+        // Same inode with table dropped in-place must also re-initialize cleanly.
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("DROP TABLE accounts;").unwrap();
+        drop(conn);
+        assert!(load_accounts(&path).unwrap().is_empty());
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_count_eligible_accounts_excludes_ineligible_rows() {
+        let path = create_test_db();
+        let conn = open_db(&path).unwrap();
+        let rows = [
+            // Eligible: valid token, active status, explicit is_forbidden = false
+            ("ok-1", "ok1@example.com", r#"{"access_token":"a","refresh_token":"1//ok"}"#, Some(r#"{"is_forbidden":false}"#), "active"),
+            // Eligible: valid token, active status, corrupt quota_json falls back to db_status
+            ("ok-corrupt-q", "ok2@example.com", r#"{"access_token":"a","refresh_token":"1//ok"}"#, Some("{bad-quota"), "active"),
+            // Excluded: corrupt token_json
+            ("bad-tok-json", "bt1@example.com", "{not-json", None, "active"),
+            // Excluded: non-object token_json
+            ("bad-tok-arr", "bt2@example.com", "[\"refresh_token\"]", None, "active"),
+            // Excluded: missing refresh_token
+            ("bad-tok-missing", "bt3@example.com", r#"{"access_token":"a"}"#, None, "active"),
+            // Excluded: whitespace-only refresh_token
+            ("bad-tok-empty", "bt4@example.com", r#"{"access_token":"a","refresh_token":"   "}"#, None, "active"),
+            // Excluded: blocked statuses
+            ("bad-val", "s1@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, None, "validation_required"),
+            ("bad-forb", "s2@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, None, "forbidden"),
+            ("bad-exp", "s3@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, None, "expired"),
+            ("bad-rl", "s4@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, None, "rate_limited"),
+            // Excluded: quota_json.is_forbidden == true
+            ("bad-q-forb", "q1@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, Some(r#"{"is_forbidden":true}"#), "active"),
+            // Excluded: quota_json.status == FORBIDDEN
+            ("bad-q-stat", "q2@example.com", r#"{"access_token":"a","refresh_token":"1//r"}"#, Some(r#"{"status":"FORBIDDEN"}"#), "active"),
+        ];
+        for (id, email, tok, quota, status) in rows {
+            conn.execute(
+                "INSERT INTO accounts (id, provider, email, token_json, quota_json, created_at, last_used, status, is_active)
+                 VALUES (?1, 'google', ?2, ?3, ?4, 1000, 1000, ?5, 0)",
+                params![id, email, tok, quota, status],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // acc-1 from create_test_db() + ok-1 + ok-corrupt-q = 3 eligible
+        assert_eq!(count_eligible_accounts(&path).unwrap(), 3);
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_load_active_account_orders_by_last_used_desc() {
+        let path = create_test_db();
+        let conn = open_db(&path).unwrap();
+        // acc-1 already has is_active = 1, last_used = 1000.
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, token_json, created_at, last_used, status, is_active)
+             VALUES ('acc-newer', 'google', 'newer@example.com', '{\"access_token\":\"a\",\"refresh_token\":\"1//n\"}', 1000, 5000, 'active', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, token_json, created_at, last_used, status, is_active)
+             VALUES ('acc-older', 'google', 'older@example.com', '{\"access_token\":\"a\",\"refresh_token\":\"1//o\"}', 1000, 2000, 'active', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let active = load_active_account(&path).unwrap().unwrap();
+        assert_eq!(active.id, "acc-newer");
+        assert_eq!(active.email, "newer@example.com");
+        cleanup_sqlite_files(&path);
     }
 }

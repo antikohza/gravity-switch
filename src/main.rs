@@ -17,8 +17,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use types::{
     Account, AccountStatus, AccountTier, DaemonConfig, SwitchResult, SwitchStrategy, WatchFamily,
 };
@@ -150,6 +152,10 @@ enum Commands {
         threshold: f64,
         #[arg(long, value_enum, default_value_t = WatchFamily::Both)]
         family: WatchFamily,
+        #[arg(long, value_enum, default_value_t = SwitchStrategy::HighestQuota)]
+        strategy: SwitchStrategy,
+        #[arg(long)]
+        exclude: Vec<String>,
         #[arg(long)]
         no_resume: bool,
     },
@@ -500,8 +506,69 @@ async fn exec_status(
     db_path: &Path,
     cached: bool,
     active_only: bool,
+    full_pool: bool,
 ) -> Result<(Vec<Account>, StatusPayload)> {
     let start = Instant::now();
+    if active_only && !full_pool && !cached {
+        let mut active_opt = db::load_active_account(db_path)?;
+        if let Some(app_email) = switcher::read_active_email_from_app_storage() {
+            if active_opt
+                .as_ref()
+                .is_none_or(|a| !a.email.eq_ignore_ascii_case(&app_email))
+            {
+                let mut accounts = db::load_accounts(db_path)?;
+                apply_app_storage_active_in_memory(&mut accounts);
+                active_opt = accounts.into_iter().find(|a| a.is_active);
+            }
+        }
+        let result_accounts = if let Some(prev) = active_opt {
+            let prev_access = prev.token.access_token.clone();
+            let prev_project = prev.token.project_id.clone();
+            let prev_status = prev.status.clone();
+            let prev_reason = prev.status_reason.clone();
+            let prev_g5 = prev.gemini_5h();
+            let prev_gw = prev.gemini_weekly();
+            let prev_c5 = prev.claude_5h();
+            let prev_cw = prev.claude_weekly();
+            let prev_g5_rst = prev.quota.as_ref().and_then(|q| q.gemini_5h_reset.clone());
+            let prev_gw_rst = prev.quota.as_ref().and_then(|q| q.gemini_weekly_reset.clone());
+            let prev_c5_rst = prev.quota.as_ref().and_then(|q| q.claude_5h_reset.clone());
+            let prev_cw_rst = prev.quota.as_ref().and_then(|q| q.claude_weekly_reset.clone());
+            let polled = quota::poll_account(client, &prev).await;
+            let cur_g5_rst = polled.quota.as_ref().and_then(|q| q.gemini_5h_reset.as_ref());
+            let cur_gw_rst = polled.quota.as_ref().and_then(|q| q.gemini_weekly_reset.as_ref());
+            let cur_c5_rst = polled.quota.as_ref().and_then(|q| q.claude_5h_reset.as_ref());
+            let cur_cw_rst = polled.quota.as_ref().and_then(|q| q.claude_weekly_reset.as_ref());
+            if polled.status != prev_status
+                || polled.status_reason != prev_reason
+                || polled.token.access_token != prev_access
+                || polled.token.project_id != prev_project
+                || polled.gemini_5h() != prev_g5
+                || polled.gemini_weekly() != prev_gw
+                || polled.claude_5h() != prev_c5
+                || polled.claude_weekly() != prev_cw
+                || cur_g5_rst != prev_g5_rst.as_ref()
+                || cur_gw_rst != prev_gw_rst.as_ref()
+                || cur_c5_rst != prev_c5_rst.as_ref()
+                || cur_cw_rst != prev_cw_rst.as_ref()
+            {
+                let _ = db::save_account_state(db_path, &polled);
+            }
+            vec![polled]
+        } else {
+            Vec::new()
+        };
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let payload = StatusPayload::from_accounts(
+            &result_accounts,
+            elapsed_ms,
+            cached,
+            active_only,
+            db_path,
+        );
+        return Ok((result_accounts, payload));
+    }
+
     let mut accounts = db::load_accounts(db_path)?;
     apply_app_storage_active_in_memory(&mut accounts);
 
@@ -791,7 +858,7 @@ async fn handle_serve_request(
                 cached,
                 active_only,
             } => {
-                let (_, payload) = exec_status(client, db_path, cached, active_only).await?;
+                let (_, payload) = exec_status(client, db_path, cached, active_only, true).await?;
                 Ok(serde_json::to_value(payload)?)
             }
             ServeCommand::Refresh => {
@@ -884,23 +951,73 @@ async fn handle_serve_request(
     }
 }
 
+fn is_slow_serve_command(cmd: &ServeCommand) -> bool {
+    matches!(
+        cmd,
+        ServeCommand::Status { cached: false, .. }
+            | ServeCommand::Refresh
+            | ServeCommand::Switch { .. }
+            | ServeCommand::Next { .. }
+            | ServeCommand::VerifyUrl { .. }
+    )
+}
+
+fn is_mutating_switch_command(cmd: &ServeCommand) -> bool {
+    matches!(cmd, ServeCommand::Switch { .. } | ServeCommand::Next { .. })
+}
+
 async fn run_serve(client: &reqwest::Client, db_path: &Path) -> Result<()> {
     const MAX_SERVE_LINE_BYTES: usize = 1024 * 1024;
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
-    let stdout = std::io::stdout();
     let mut buf = Vec::with_capacity(1024);
     let proxy_mgr = ProxyManager::new();
+    let switch_lock = Arc::new(AsyncMutex::new(()));
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<ServeResponse>();
+    let (pipe_closed_tx, mut pipe_closed_rx) = tokio::sync::watch::channel(false);
+
+    let writer_handle = tokio::spawn(async move {
+        let stdout = std::io::stdout();
+        while let Some(resp) = resp_rx.recv().await {
+            let Ok(encoded) = serde_json::to_string(&resp) else {
+                continue;
+            };
+            let write_res = {
+                let mut out = stdout.lock();
+                writeln!(out, "{encoded}").and_then(|_| out.flush())
+            };
+            if let Err(e) = write_res {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("serve stdout write error: {e}");
+                }
+                let _ = pipe_closed_tx.send(true);
+                break;
+            }
+        }
+    });
 
     loop {
         buf.clear();
-        let n = (&mut reader)
-            .take((MAX_SERVE_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf)
-            .await?;
-        if n == 0 {
-            break;
-        }
+        let read_res = {
+            let mut limited = (&mut reader).take((MAX_SERVE_LINE_BYTES + 1) as u64);
+            tokio::select! {
+                _ = pipe_closed_rx.changed() => {
+                    if *pipe_closed_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = limited.read_until(b'\n', &mut buf) => res,
+            }
+        };
+        let _n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("serve stdin read error: {e}");
+                break;
+            }
+        };
         if buf.len() > MAX_SERVE_LINE_BYTES && !buf.ends_with(b"\n") {
             loop {
                 let chunk = reader.fill_buf().await?;
@@ -914,11 +1031,12 @@ async fn run_serve(client: &reqwest::Client, db_path: &Path) -> Result<()> {
                 let len = chunk.len();
                 reader.consume(len);
             }
-            let resp = ServeResponse::err(0, "Request line too large (max 1 MiB)");
-            let encoded = serde_json::to_string(&resp)?;
-            let mut out = stdout.lock();
-            writeln!(out, "{encoded}")?;
-            out.flush()?;
+            if resp_tx
+                .send(ServeResponse::err(0, "Request line too large (max 1 MiB)"))
+                .is_err()
+            {
+                break;
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -926,22 +1044,50 @@ async fn run_serve(client: &reqwest::Client, db_path: &Path) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<ServeRequest>(trimmed) {
-            Ok(req) => handle_serve_request(client, db_path, &proxy_mgr, req).await,
+        match serde_json::from_str::<ServeRequest>(trimmed) {
+            Ok(req) => {
+                if is_slow_serve_command(&req.command) {
+                    let c = client.clone();
+                    let p = db_path.to_path_buf();
+                    let pm = proxy_mgr.clone();
+                    let tx = resp_tx.clone();
+                    let sl = Arc::clone(&switch_lock);
+                    tokio::spawn(async move {
+                        let _guard = if is_mutating_switch_command(&req.command) {
+                            Some(sl.lock().await)
+                        } else {
+                            None
+                        };
+                        let resp = handle_serve_request(&c, &p, &pm, req).await;
+                        let _ = tx.send(resp);
+                    });
+                } else {
+                    let resp = handle_serve_request(client, db_path, &proxy_mgr, req).await;
+                    if resp_tx.send(resp).is_err() {
+                        break;
+                    }
+                }
+            }
             Err(e) => {
                 let fallback_id = serde_json::from_str::<Value>(trimmed)
                     .ok()
                     .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
                     .unwrap_or(0);
-                ServeResponse::err(fallback_id, format!("Invalid request JSON: {e}"))
+                if resp_tx
+                    .send(ServeResponse::err(
+                        fallback_id,
+                        format!("Invalid request JSON: {e}"),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
             }
-        };
-        let encoded = serde_json::to_string(&resp)?;
-        let mut out = stdout.lock();
-        writeln!(out, "{encoded}")?;
-        out.flush()?;
+        }
     }
 
+    drop(resp_tx);
+    let _ = writer_handle.await;
     let _ = proxy_mgr.stop().await;
     Ok(())
 }
@@ -960,7 +1106,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let client = build_http_client()?;
             let (result_accounts, payload) =
-                exec_status(&client, &db_path, cached, active_only).await?;
+                exec_status(&client, &db_path, cached, active_only, json).await?;
             if json {
                 println!("{}", serde_json::to_string(&payload)?);
             } else {
@@ -1143,6 +1289,8 @@ async fn run(cli: Cli) -> Result<()> {
             pool_secs,
             threshold,
             family,
+            strategy: _strategy,
+            exclude: _exclude,
             no_resume,
         } => {
             let cfg = DaemonConfig {

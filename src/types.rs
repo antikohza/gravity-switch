@@ -478,6 +478,25 @@ impl Account {
             Some(q) => q,
             None => return -1.0,
         };
+        let items: [Option<f64>; 4] = match family {
+            WatchFamily::Gemini => [q.gemini_5h_pct, q.gemini_weekly_pct, None, None],
+            WatchFamily::Claude => [q.claude_5h_pct, q.claude_weekly_pct, None, None],
+            WatchFamily::Both => [
+                q.gemini_5h_pct,
+                q.gemini_weekly_pct,
+                q.claude_5h_pct,
+                q.claude_weekly_pct,
+            ],
+        };
+        let mut sum = 0.0;
+        let mut cnt = 0.0;
+        for v in items.into_iter().flatten() {
+            sum += v;
+            cnt += 1.0;
+        }
+        if cnt == 0.0 {
+            return -1.0;
+        }
         let min_pct = q.min_remaining_for_family(family);
         let tier_bonus = match self.tier() {
             AccountTier::Ultra => 2000.0,
@@ -485,29 +504,7 @@ impl Account {
             AccountTier::Free => 0.0,
             AccountTier::Unknown => 0.0,
         };
-        let avg_pct = {
-            let mut sum = 0.0;
-            let mut cnt = 0.0;
-            let items: Vec<Option<f64>> = match family {
-                WatchFamily::Gemini => vec![q.gemini_5h_pct, q.gemini_weekly_pct],
-                WatchFamily::Claude => vec![q.claude_5h_pct, q.claude_weekly_pct],
-                WatchFamily::Both => vec![
-                    q.gemini_5h_pct,
-                    q.gemini_weekly_pct,
-                    q.claude_5h_pct,
-                    q.claude_weekly_pct,
-                ],
-            };
-            for v in items.into_iter().flatten() {
-                sum += v;
-                cnt += 1.0;
-            }
-            if cnt > 0.0 {
-                sum / cnt
-            } else {
-                min_pct
-            }
-        };
+        let avg_pct = sum / cnt;
         tier_bonus + min_pct * 2.0 + avg_pct
     }
 
@@ -618,5 +615,27 @@ mod tests {
         };
         snap.populate_summaries_from_groups();
         assert_eq!(snap.gemini_5h_pct, Some(0.0));
+    }
+
+    #[test]
+    fn test_score_for_family_returns_neg_one_when_family_missing() {
+        let acc = Account {
+            id: "1".to_string(),
+            email: "pro@example.com".to_string(),
+            token: TokenData::default(),
+            quota: Some(QuotaSnapshot {
+                tier: AccountTier::Pro,
+                gemini_5h_pct: Some(90.0),
+                gemini_weekly_pct: Some(90.0),
+                claude_5h_pct: None,
+                claude_weekly_pct: None,
+                ..Default::default()
+            }),
+            status: AccountStatus::Ready,
+            status_reason: None,
+            is_active: false,
+        };
+        assert!(acc.score_for_family(WatchFamily::Gemini) > 1000.0);
+        assert_eq!(acc.score_for_family(WatchFamily::Claude), -1.0);
     }
 }

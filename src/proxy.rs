@@ -338,31 +338,65 @@ impl ProxyMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbCacheKey {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn db_wal_path(db_path: &std::path::Path) -> PathBuf {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn db_cache_key(db_path: &std::path::Path) -> DbCacheKey {
+    DbCacheKey {
+        db: file_stamp(db_path),
+        wal: file_stamp(&db_wal_path(db_path)),
+    }
+}
+
 #[derive(Default)]
 struct AccountCache {
     accounts: Vec<Account>,
     loaded_at: Option<Instant>,
-    db_mtime: Option<std::time::SystemTime>,
+    db_key: Option<DbCacheKey>,
 }
 
 impl AccountCache {
     fn invalidate(&mut self) {
         self.loaded_at = None;
+        self.db_key = None;
     }
 
     fn get_or_load(&mut self, db_path: &std::path::Path) -> Result<Vec<Account>> {
-        let mtime = std::fs::metadata(db_path).and_then(|m| m.modified()).ok();
+        let key = db_cache_key(db_path);
         let fresh = self
             .loaded_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            && mtime == self.db_mtime;
+            && self.db_key == Some(key);
         if fresh {
             return Ok(self.accounts.clone());
         }
         let loaded = db::load_accounts(db_path)?;
         self.accounts = loaded.clone();
         self.loaded_at = Some(Instant::now());
-        self.db_mtime = mtime;
+        self.db_key = Some(key);
         Ok(loaded)
     }
 }
@@ -548,8 +582,12 @@ impl ProxyManager {
         m.snapshot()
     }
 
-    pub fn reset_cooldowns(&self) -> ProxyStatusPayload {
+    pub fn invalidate_account_cache(&self) {
         self.account_cache.lock().unwrap().invalidate();
+    }
+
+    pub fn reset_cooldowns(&self) -> ProxyStatusPayload {
+        self.invalidate_account_cache();
         let mut m = self.metrics.lock().unwrap();
         m.cooldowns.clear();
         m.bump_revision();
@@ -601,7 +639,45 @@ fn error_response(status: StatusCode, format: &str, message: &str) -> Response<B
     json_response(status, &body)
 }
 
-fn extract_api_key(headers: &HeaderMap) -> Option<String> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_api_key(headers: &HeaderMap, query: &str) -> Option<String> {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         let mut parts = auth.split_whitespace();
         if let (Some(scheme), Some(tok), None) = (parts.next(), parts.next(), parts.next()) {
@@ -622,7 +698,28 @@ fn extract_api_key(headers: &HeaderMap) -> Option<String> {
             return Some(t.to_string());
         }
     }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "key" {
+                let decoded = percent_decode(v);
+                let t = decoded.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
     None
+}
+
+fn parse_gemini_model_action(path: &str) -> Option<(String, String)> {
+    let tail = path.strip_prefix("/v1beta/models/")?;
+    let decoded = percent_decode(tail);
+    let (model, action) = decoded.split_once(':')?;
+    if model.is_empty() || action.is_empty() {
+        return None;
+    }
+    Some((model.to_string(), action.to_string()))
 }
 
 async fn read_body_capped(req: Request<Incoming>) -> std::result::Result<Bytes, (StatusCode, String)> {
@@ -643,6 +740,36 @@ async fn read_body_capped(req: Request<Incoming>) -> std::result::Result<Bytes, 
     Ok(Bytes::from(out))
 }
 
+fn tier_rank(account: &Account) -> u8 {
+    match account.tier() {
+        AccountTier::Ultra => 2,
+        AccountTier::Pro => 1,
+        _ => 0,
+    }
+}
+
+fn account_quota_pct(account: &Account, claude_family: bool) -> f64 {
+    if claude_family {
+        account
+            .claude_5h()
+            .or_else(|| account.claude_weekly())
+            .unwrap_or(50.0)
+    } else {
+        account
+            .gemini_5h()
+            .or_else(|| account.gemini_weekly())
+            .unwrap_or(50.0)
+    }
+}
+
+fn quota_bucket(pct: f64) -> i32 {
+    if pct <= 0.0 {
+        0
+    } else {
+        pct.clamp(0.0, 100.0).ceil() as i32
+    }
+}
+
 fn select_candidates(
     accounts: &[Account],
     metrics: &mut ProxyMetrics,
@@ -650,7 +777,11 @@ fn select_candidates(
     session_key: Option<&str>,
 ) -> Vec<Account> {
     let now = Instant::now();
+    let before_cd = metrics.cooldowns.len();
     metrics.cooldowns.retain(|_, v| v.until > now);
+    if metrics.cooldowns.len() != before_cd {
+        metrics.bump_revision();
+    }
     metrics.sticky_sessions.retain(|_, v| v.expires_at > now);
 
     let mut ready: Vec<Account> = accounts
@@ -670,36 +801,34 @@ fn select_candidates(
     }
 
     ready.sort_by(|a, b| {
-        let tier_a = match a.tier() {
-            AccountTier::Ultra => 2,
-            AccountTier::Pro => 1,
-            _ => 0,
-        };
-        let tier_b = match b.tier() {
-            AccountTier::Ultra => 2,
-            AccountTier::Pro => 1,
-            _ => 0,
-        };
-        let q_a = if claude_family {
-            a.claude_5h().or_else(|| a.claude_weekly()).unwrap_or(50.0)
-        } else {
-            a.gemini_5h().or_else(|| a.gemini_weekly()).unwrap_or(50.0)
-        };
-        let q_b = if claude_family {
-            b.claude_5h().or_else(|| b.claude_weekly()).unwrap_or(50.0)
-        } else {
-            b.gemini_5h().or_else(|| b.gemini_weekly()).unwrap_or(50.0)
-        };
-        tier_b
-            .cmp(&tier_a)
+        let q_a = account_quota_pct(a, claude_family);
+        let q_b = account_quota_pct(b, claude_family);
+        tier_rank(b)
+            .cmp(&tier_rank(a))
+            .then_with(|| quota_bucket(q_b).cmp(&quota_bucket(q_a)))
             .then_with(|| q_b.partial_cmp(&q_a).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.email.cmp(&b.email))
     });
 
     if !ready.is_empty() {
-        let offset = metrics.rr_cursor % ready.len();
-        metrics.rr_cursor = metrics.rr_cursor.wrapping_add(1);
-        ready.rotate_left(offset);
+        let top_key = (
+            tier_rank(&ready[0]),
+            quota_bucket(account_quota_pct(&ready[0], claude_family)),
+        );
+        let tied_len = ready
+            .iter()
+            .take_while(|a| {
+                (
+                    tier_rank(a),
+                    quota_bucket(account_quota_pct(a, claude_family)),
+                ) == top_key
+            })
+            .count();
+        if tied_len > 1 {
+            let offset = metrics.rr_cursor % tied_len;
+            metrics.rr_cursor = metrics.rr_cursor.wrapping_add(1);
+            ready[..tied_len].rotate_left(offset);
+        }
     }
 
     if let Some(sk) = session_key {
@@ -793,22 +922,26 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
         );
     }
 
-    // API Key check when configured (also touch activity on API calls).
+    // API Key check when configured; only touch idle timer after auth succeeds.
     let (configured_key, aliases, available_models) = {
-        let mut m = state.metrics.lock().unwrap();
-        m.touch_activity();
+        let m = state.metrics.lock().unwrap();
         (
             m.config.api_key.clone(),
             m.config.model_aliases.clone(),
             m.available_models_list(),
         )
     };
-    if !configured_key.trim().is_empty() {
-        let provided = extract_api_key(req.headers());
-        if provided.as_deref() != Some(configured_key.trim()) {
+    let expected_key = configured_key.trim();
+    if !expected_key.is_empty() {
+        let provided = extract_api_key(req.headers(), &query);
+        let ok = provided
+            .as_deref()
+            .is_some_and(|p| constant_time_eq(p.as_bytes(), expected_key.as_bytes()));
+        if !ok {
             return error_response(StatusCode::UNAUTHORIZED, fmt_kind, "Invalid or missing API key");
         }
     }
+    state.metrics.lock().unwrap().touch_activity();
 
     // Model discovery & count_tokens endpoints.
     if method == Method::GET && path == "/v1/models" {
@@ -846,8 +979,8 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
         return json_response(StatusCode::OK, &gemini_models_list_json(&aliases));
     }
     if method == Method::GET && path.starts_with("/v1beta/models/") {
-        let model = path.trim_start_matches("/v1beta/models/");
-        let exists = available_models.iter().any(|m| m.eq_ignore_ascii_case(model));
+        let model = percent_decode(path.trim_start_matches("/v1beta/models/"));
+        let exists = available_models.iter().any(|m| m.eq_ignore_ascii_case(&model));
         if !exists {
             return error_response(
                 StatusCode::NOT_FOUND,
@@ -913,8 +1046,7 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
         let stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         (RouteKind::Anthropic, model, stream)
     } else if method == Method::POST && path.starts_with("/v1beta/models/") {
-        let tail = path.trim_start_matches("/v1beta/models/");
-        let Some((model_raw, action_raw)) = tail.split_once(':') else {
+        let Some((model_raw, action_raw)) = parse_gemini_model_action(&path) else {
             return error_response(StatusCode::NOT_FOUND, "gemini", "Expected :generateContent or :streamGenerateContent");
         };
         if action_raw == "countTokens" {
@@ -927,7 +1059,7 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
             return error_response(StatusCode::NOT_FOUND, "gemini", "Unsupported Gemini action");
         }
         let stream = action_raw == "streamGenerateContent" || query.contains("alt=sse");
-        (RouteKind::Gemini, model_raw.to_string(), stream)
+        (RouteKind::Gemini, model_raw, stream)
     } else {
         return error_response(StatusCode::NOT_FOUND, fmt_kind, "Route not found");
     };
@@ -1186,121 +1318,21 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
 
             // Streaming SSE response.
             let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
-            let metrics_arc = Arc::clone(&state.metrics);
-            let acc_email = acc.email.clone();
-            let method_str = method.to_string();
-            let path_clone = path.clone();
-            let fmt_str = fmt_kind.to_string();
-            let req_model_clone = requested_model.clone();
-            let res_model_clone = resolved_model.clone();
-            let req_id_clone = req_id.clone();
-            let is_gemini_stream = matches!(route_kind, RouteKind::Gemini);
-            let is_anthropic_stream = matches!(route_kind, RouteKind::Anthropic);
+            let meta = StreamLogMeta {
+                metrics: Arc::clone(&state.metrics),
+                started,
+                acc_email: acc.email.clone(),
+                method: method.to_string(),
+                path: path.clone(),
+                fmt: fmt_kind.to_string(),
+                requested_model: requested_model.clone(),
+                resolved_model: resolved_model.clone(),
+                req_id: req_id.clone(),
+            };
+            let byte_stream = resp.bytes_stream();
 
             tokio::spawn(async move {
-                let mut byte_stream = resp.bytes_stream();
-                let mut line_buf = String::new();
-                let mut oa_state = OpenAiStreamState::new(req_id_clone.clone(), res_model_clone.clone());
-                let mut an_state = AnthropicStreamState::new(req_id_clone, res_model_clone.clone());
-
-                while let Some(chunk_res) = byte_stream.next().await {
-                    let Ok(chunk) = chunk_res else {
-                        break;
-                    };
-                    let text = String::from_utf8_lossy(&chunk);
-                    line_buf.push_str(&text);
-
-                    while let Some(nl_pos) = line_buf.find('\n') {
-                        let raw_line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
-                        line_buf.drain(..=nl_pos);
-
-                        let Some(data_str) = raw_line.strip_prefix("data:") else {
-                            continue;
-                        };
-                        let trimmed = data_str.trim();
-                        if trimmed.is_empty() || trimmed == "[DONE]" {
-                            continue;
-                        }
-                        let Ok(frame_val) = serde_json::from_str::<Value>(trimmed) else {
-                            continue;
-                        };
-
-                        if is_gemini_stream {
-                            let unwrapped = unwrap_cloudcode_response(&frame_val);
-                            if let Some(u) = unwrapped.get("usageMetadata") {
-                                oa_state.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(oa_state.input_tokens);
-                                oa_state.output_tokens = u["candidatesTokenCount"].as_u64().unwrap_or(oa_state.output_tokens);
-                                oa_state.cached_tokens = u["cachedContentTokenCount"].as_u64().unwrap_or(oa_state.cached_tokens);
-                            }
-                            let sse = format!("data: {}\n\n", serde_json::to_string(&unwrapped).unwrap_or_default());
-                            if tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_err() {
-                                break;
-                            }
-                        } else if is_anthropic_stream {
-                            for (ev_name, ev_data) in cloudcode_sse_frame_to_anthropic_events(&frame_val, &mut an_state) {
-                                let sse = format!(
-                                    "event: {ev_name}\ndata: {}\n\n",
-                                    serde_json::to_string(&ev_data).unwrap_or_default()
-                                );
-                                if tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        } else {
-                            for chunk_val in cloudcode_sse_frame_to_openai_chunks(&frame_val, &mut oa_state) {
-                                let sse = format!(
-                                    "data: {}\n\n",
-                                    serde_json::to_string(&chunk_val).unwrap_or_default()
-                                );
-                                if tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Finalize stream.
-                if is_anthropic_stream {
-                    for (ev_name, ev_data) in anthropic_final_events(&mut an_state) {
-                        let sse = format!(
-                            "event: {ev_name}\ndata: {}\n\n",
-                            serde_json::to_string(&ev_data).unwrap_or_default()
-                        );
-                        let _ = tx.send(Ok(Frame::data(Bytes::from(sse)))).await;
-                    }
-                } else if !is_gemini_stream {
-                    let done_chunk = openai_done_chunk(&oa_state);
-                    let sse = format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        serde_json::to_string(&done_chunk).unwrap_or_default()
-                    );
-                    let _ = tx.send(Ok(Frame::data(Bytes::from(sse)))).await;
-                }
-
-                let (in_t, out_t, cached_t) = if is_anthropic_stream {
-                    (an_state.input_tokens, an_state.output_tokens, an_state.cached_tokens)
-                } else {
-                    (oa_state.input_tokens, oa_state.output_tokens, oa_state.cached_tokens)
-                };
-
-                metrics_arc.lock().unwrap().push_log(ProxyLogEntry {
-                    id: 0,
-                    ts_ms: Utc::now().timestamp_millis(),
-                    method: method_str,
-                    path: path_clone,
-                    format: fmt_str,
-                    requested_model: req_model_clone,
-                    resolved_model: res_model_clone,
-                    account_email: Some(acc_email),
-                    status: 200,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    stream: true,
-                    input_tokens: in_t,
-                    output_tokens: out_t,
-                    cached_tokens: cached_t,
-                    error: None,
-                });
+                relay_sse_stream(byte_stream, tx, meta).await;
             });
 
             let stream_body = StreamBody::new(tokio_stream_from_mpsc(rx));
@@ -1342,6 +1374,221 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
     error_response(last_status, fmt_kind, &last_err)
 }
 
+fn drain_byte_lines(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+        let mut raw: Vec<u8> = buf.drain(..=nl_pos).collect();
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        lines.push(String::from_utf8_lossy(&raw).into_owned());
+    }
+    lines
+}
+
+fn flush_byte_line(buf: &mut Vec<u8>) -> Option<String> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mut raw = std::mem::take(buf);
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn sse_error_event(fmt: &str, message: &str) -> String {
+    let payload = match fmt {
+        "anthropic" => json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": message
+            }
+        }),
+        "gemini" => json!({
+            "error": {
+                "code": 502,
+                "message": message,
+                "status": "INTERNAL"
+            }
+        }),
+        _ => json!({
+            "error": {
+                "message": message,
+                "type": "server_error",
+                "code": 502
+            }
+        }),
+    };
+    let serialized = serde_json::to_string(&payload).unwrap_or_default();
+    if fmt == "anthropic" {
+        format!("event: error\ndata: {serialized}\n\n")
+    } else {
+        format!("data: {serialized}\n\n")
+    }
+}
+
+struct StreamLogMeta {
+    metrics: Arc<Mutex<ProxyMetrics>>,
+    started: Instant,
+    acc_email: String,
+    method: String,
+    path: String,
+    fmt: String,
+    requested_model: String,
+    resolved_model: String,
+    req_id: String,
+}
+
+async fn emit_sse_data_line(
+    raw_line: &str,
+    fmt: &str,
+    oa_state: &mut OpenAiStreamState,
+    an_state: &mut AnthropicStreamState,
+    tx: &mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
+) -> bool {
+    let Some(data_str) = raw_line.strip_prefix("data:") else {
+        return true;
+    };
+    let trimmed = data_str.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return true;
+    }
+    let Ok(frame_val) = serde_json::from_str::<Value>(trimmed) else {
+        return true;
+    };
+
+    if fmt == "gemini" {
+        let unwrapped = unwrap_cloudcode_response(&frame_val);
+        if let Some(u) = unwrapped.get("usageMetadata") {
+            oa_state.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(oa_state.input_tokens);
+            oa_state.output_tokens = u["candidatesTokenCount"].as_u64().unwrap_or(oa_state.output_tokens);
+            oa_state.cached_tokens = u["cachedContentTokenCount"].as_u64().unwrap_or(oa_state.cached_tokens);
+        }
+        let sse = format!(
+            "data: {}\n\n",
+            serde_json::to_string(&unwrapped).unwrap_or_default()
+        );
+        return tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_ok();
+    } else if fmt == "anthropic" {
+        for (ev_name, ev_data) in cloudcode_sse_frame_to_anthropic_events(&frame_val, an_state) {
+            let sse = format!(
+                "event: {ev_name}\ndata: {}\n\n",
+                serde_json::to_string(&ev_data).unwrap_or_default()
+            );
+            if tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_err() {
+                return false;
+            }
+        }
+    } else {
+        for chunk_val in cloudcode_sse_frame_to_openai_chunks(&frame_val, oa_state) {
+            let sse = format!(
+                "data: {}\n\n",
+                serde_json::to_string(&chunk_val).unwrap_or_default()
+            );
+            if tx.send(Ok(Frame::data(Bytes::from(sse)))).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn relay_sse_stream<S, E>(
+    mut byte_stream: S,
+    tx: mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
+    meta: StreamLogMeta,
+) where
+    S: futures::Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let is_gemini_stream = meta.fmt == "gemini";
+    let is_anthropic_stream = meta.fmt == "anthropic";
+    let mut byte_buf: Vec<u8> = Vec::new();
+    let mut oa_state = OpenAiStreamState::new(meta.req_id.clone(), meta.resolved_model.clone());
+    let mut an_state = AnthropicStreamState::new(meta.req_id, meta.resolved_model.clone());
+    let mut stream_err: Option<String> = None;
+    let mut client_closed = false;
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                stream_err = Some(format!("Upstream stream error: {e}"));
+                break;
+            }
+        };
+        byte_buf.extend_from_slice(&chunk);
+        for raw_line in drain_byte_lines(&mut byte_buf) {
+            if !emit_sse_data_line(&raw_line, &meta.fmt, &mut oa_state, &mut an_state, &tx).await {
+                client_closed = true;
+                break;
+            }
+        }
+        if client_closed {
+            break;
+        }
+    }
+
+    if stream_err.is_none() && !client_closed {
+        if let Some(last_line) = flush_byte_line(&mut byte_buf) {
+            if !emit_sse_data_line(&last_line, &meta.fmt, &mut oa_state, &mut an_state, &tx).await {
+                client_closed = true;
+            }
+        }
+    }
+
+    // Finalize stream: emit error event without [DONE]/message_stop on upstream failure.
+    if let Some(ref err_msg) = stream_err {
+        let err_sse = sse_error_event(&meta.fmt, err_msg);
+        let _ = tx.send(Ok(Frame::data(Bytes::from(err_sse)))).await;
+    } else if !client_closed {
+        if is_anthropic_stream {
+            for (ev_name, ev_data) in anthropic_final_events(&mut an_state) {
+                let sse = format!(
+                    "event: {ev_name}\ndata: {}\n\n",
+                    serde_json::to_string(&ev_data).unwrap_or_default()
+                );
+                let _ = tx.send(Ok(Frame::data(Bytes::from(sse)))).await;
+            }
+        } else if !is_gemini_stream {
+            let done_chunk = openai_done_chunk(&oa_state);
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&done_chunk).unwrap_or_default()
+            );
+            let _ = tx.send(Ok(Frame::data(Bytes::from(sse)))).await;
+        }
+    }
+
+    let (in_t, out_t, cached_t) = if is_anthropic_stream {
+        (an_state.input_tokens, an_state.output_tokens, an_state.cached_tokens)
+    } else {
+        (oa_state.input_tokens, oa_state.output_tokens, oa_state.cached_tokens)
+    };
+    let status_code = if stream_err.is_some() { 502 } else { 200 };
+
+    meta.metrics.lock().unwrap().push_log(ProxyLogEntry {
+        id: 0,
+        ts_ms: Utc::now().timestamp_millis(),
+        method: meta.method,
+        path: meta.path,
+        format: meta.fmt,
+        requested_model: meta.requested_model,
+        resolved_model: meta.resolved_model,
+        account_email: Some(meta.acc_email),
+        status: status_code,
+        latency_ms: meta.started.elapsed().as_millis() as u64,
+        stream: true,
+        input_tokens: in_t,
+        output_tokens: out_t,
+        cached_tokens: cached_t,
+        error: stream_err,
+    });
+}
+
 fn tokio_stream_from_mpsc(
     rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
 ) -> impl futures::Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> {
@@ -1381,15 +1628,264 @@ mod tests {
     fn test_api_key_extraction_and_auth() {
         let mut h = HeaderMap::new();
         h.insert("authorization", HeaderValue::from_static("Bearer gs-secret-1"));
-        assert_eq!(extract_api_key(&h).as_deref(), Some("gs-secret-1"));
+        assert_eq!(extract_api_key(&h, "").as_deref(), Some("gs-secret-1"));
 
         let mut h2 = HeaderMap::new();
         h2.insert("x-api-key", HeaderValue::from_static("gs-secret-2"));
-        assert_eq!(extract_api_key(&h2).as_deref(), Some("gs-secret-2"));
+        assert_eq!(extract_api_key(&h2, "").as_deref(), Some("gs-secret-2"));
 
         let mut h3 = HeaderMap::new();
         h3.insert("x-goog-api-key", HeaderValue::from_static("gs-secret-3"));
-        assert_eq!(extract_api_key(&h3).as_deref(), Some("gs-secret-3"));
+        assert_eq!(extract_api_key(&h3, "").as_deref(), Some("gs-secret-3"));
+
+        // Gemini SDK ?key= query param (including percent-encoding and other params).
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_api_key(&empty, "alt=sse&key=gs-secret%2D4").as_deref(),
+            Some("gs-secret-4")
+        );
+        assert_eq!(extract_api_key(&empty, "alt=sse&key="), None);
+        assert_eq!(extract_api_key(&empty, "other=1"), None);
+
+        // Constant-time byte comparison.
+        assert!(constant_time_eq(b"gs-secret", b"gs-secret"));
+        assert!(!constant_time_eq(b"gs-secret", b"gs-secreX"));
+        assert!(!constant_time_eq(b"gs-secret", b"gs-secret-extra"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn test_gemini_percent_encoded_colon_action() {
+        assert_eq!(
+            parse_gemini_model_action("/v1beta/models/gemini-3-flash%3AcountTokens"),
+            Some(("gemini-3-flash".to_string(), "countTokens".to_string()))
+        );
+        assert_eq!(
+            parse_gemini_model_action("/v1beta/models/gemini-3-flash%3agenerateContent"),
+            Some(("gemini-3-flash".to_string(), "generateContent".to_string()))
+        );
+        assert_eq!(
+            parse_gemini_model_action("/v1beta/models/gemini-3-flash:streamGenerateContent"),
+            Some(("gemini-3-flash".to_string(), "streamGenerateContent".to_string()))
+        );
+        assert_eq!(
+            parse_gemini_model_action("/v1beta/models/gemini-3-flash"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_sse_byte_line_buffering_multibyte_utf8() {
+        // Split a 4-byte emoji (🚀 = F0 9F 9A 80) and 3-byte CJK char (語 = E8 AA 9E) across chunks.
+        let line1 = "data: {\"text\":\"hi 🚀語\"}\r\n";
+        let line2 = "data: {\"text\":\"ok\"}";
+        let bytes = line1.as_bytes();
+        let split1 = line1.find('🚀').unwrap() + 2; // mid-emoji
+        let split2 = line1.find('語').unwrap() + 1; // mid-CJK
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&bytes[..split1]);
+        assert!(drain_byte_lines(&mut buf).is_empty());
+
+        buf.extend_from_slice(&bytes[split1..split2]);
+        assert!(drain_byte_lines(&mut buf).is_empty());
+
+        buf.extend_from_slice(&bytes[split2..]);
+        buf.extend_from_slice(line2.as_bytes());
+        let drained = drain_byte_lines(&mut buf);
+        assert_eq!(drained, vec!["data: {\"text\":\"hi 🚀語\"}"]);
+
+        let tail = flush_byte_line(&mut buf);
+        assert_eq!(tail.as_deref(), Some("data: {\"text\":\"ok\"}"));
+        assert!(flush_byte_line(&mut buf).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_relay_sse_stream_midstream_error_formats() {
+        for fmt in ["openai", "anthropic", "gemini"] {
+            let mgr = ProxyManager::new();
+            let (tx, mut rx) = mpsc::channel(16);
+            let good_frame = b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \xF0\x9F";
+            let rest_frame = b"\x9A\x80\"}]}}]}}\n\n";
+            let stream = futures::stream::iter(vec![
+                Ok::<Bytes, &str>(Bytes::from_static(good_frame)),
+                Ok::<Bytes, &str>(Bytes::from_static(rest_frame)),
+                Err("connection reset"),
+            ]);
+            let meta = StreamLogMeta {
+                metrics: Arc::clone(&mgr.metrics),
+                started: Instant::now(),
+                acc_email: "a@x.com".to_string(),
+                method: "POST".to_string(),
+                path: "/test".to_string(),
+                fmt: fmt.to_string(),
+                requested_model: "gemini-3-flash".to_string(),
+                resolved_model: "gemini-3-flash".to_string(),
+                req_id: "gs-err-test".to_string(),
+            };
+            relay_sse_stream(stream, tx, meta).await;
+
+            let mut out = String::new();
+            while let Ok(frame) = rx.try_recv() {
+                if let Some(d) = frame.unwrap().data_ref() {
+                    out.push_str(&String::from_utf8_lossy(d));
+                }
+            }
+            assert!(out.contains("hello 🚀"), "fmt={fmt} corrupted UTF-8: {out}");
+            assert!(out.contains("connection reset"), "fmt={fmt} missing error event: {out}");
+            assert!(!out.contains("[DONE]"), "fmt={fmt} emitted [DONE] on error: {out}");
+            assert!(!out.contains("message_stop"), "fmt={fmt} emitted message_stop on error: {out}");
+            if fmt == "anthropic" {
+                assert!(out.contains("event: error\n"), "anthropic missing error event header: {out}");
+            }
+
+            let status = mgr.status();
+            assert_eq!(status.total_errors, 1, "fmt={fmt} did not record error count");
+            let log = &status.recent_logs[0];
+            assert_eq!(log.status, 502, "fmt={fmt} expected non-200 status");
+            assert!(
+                log.error.as_deref().is_some_and(|e| e.contains("connection reset")),
+                "fmt={fmt} missing log error: {:?}",
+                log.error
+            );
+        }
+    }
+
+    #[test]
+    fn test_account_cache_wal_key_invalidates_on_wal_change() {
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!(
+            "gravity_proxy_wal_test_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let wal_path = db_wal_path(&db_path);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&wal_path);
+
+        let _ = db::open_db(&db_path).unwrap();
+        let mut cache = AccountCache::default();
+        let first = cache.get_or_load(&db_path).unwrap();
+        assert!(first.is_empty());
+        let key_before = cache.db_key.unwrap();
+        assert!(key_before.db.is_some());
+
+        // Write/mutate the -wal file and ensure the key changes immediately within the 5s TTL.
+        std::fs::write(&wal_path, b"wal-bytes-12345").unwrap();
+        let key_after = db_cache_key(&db_path);
+        assert_ne!(key_before, key_after);
+        assert!(key_after.wal.is_some());
+
+        // Mutating -wal length/content again changes the key.
+        std::fs::write(&wal_path, b"wal-bytes-12345-more").unwrap();
+        let key_after_2 = db_cache_key(&db_path);
+        assert_ne!(key_after, key_after_2);
+
+        // Manager invalidate_account_cache clears cached state.
+        let mgr = ProxyManager::new();
+        {
+            let mut c = mgr.account_cache.lock().unwrap();
+            c.loaded_at = Some(Instant::now());
+            c.db_key = Some(key_after_2);
+        }
+        mgr.invalidate_account_cache();
+        assert!(mgr.account_cache.lock().unwrap().loaded_at.is_none());
+        assert!(mgr.account_cache.lock().unwrap().db_key.is_none());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn test_cooldown_expiry_bumps_revision() {
+        let mgr = ProxyManager::new();
+        let rev_before = {
+            let mut m = mgr.metrics.lock().unwrap();
+            m.cooldowns.insert(
+                "expiring-1".to_string(),
+                CooldownEntry {
+                    email: "exp@x.com".to_string(),
+                    reason: "HTTP 429".to_string(),
+                    until: Instant::now() + Duration::from_millis(15),
+                    strikes: 1,
+                },
+            );
+            m.bump_revision();
+            m.revision
+        };
+
+        // Before expiry, unchanged should be true.
+        let snap_same = mgr.status_since(Some(rev_before), None);
+        assert!(snap_same.unchanged);
+        assert_eq!(snap_same.cooldown_count, 1);
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // After expiry, snapshot_since must prune, bump revision, and return unchanged=false.
+        let snap_expired = mgr.status_since(Some(rev_before), None);
+        assert!(!snap_expired.unchanged);
+        assert!(snap_expired.revision > rev_before);
+        assert_eq!(snap_expired.cooldown_count, 0);
+        assert!(snap_expired.cooldowns.is_empty());
+
+        // select_candidates pruning an expired cooldown also bumps revision.
+        let rev_before_sel = {
+            let mut m = mgr.metrics.lock().unwrap();
+            m.cooldowns.insert(
+                "expiring-2".to_string(),
+                CooldownEntry {
+                    email: "exp2@x.com".to_string(),
+                    reason: "HTTP 429".to_string(),
+                    until: Instant::now() + Duration::from_millis(15),
+                    strikes: 1,
+                },
+            );
+            m.bump_revision();
+            m.revision
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut m = mgr.metrics.lock().unwrap();
+            let _ = select_candidates(&[], &mut m, false, None);
+            assert!(m.revision > rev_before_sel);
+            assert!(m.cooldowns.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_tied_only_round_robin_preserves_tier_and_quota_order() {
+        let mut metrics = ProxyMetrics::new(ProxyConfig::default());
+        let accounts = vec![
+            make_acc("pro-90-a", "a@x.com", AccountTier::Pro, 90.0, 90.0),
+            make_acc("pro-90-b", "b@x.com", AccountTier::Pro, 90.0, 90.0),
+            make_acc("pro-0", "z@x.com", AccountTier::Pro, 0.0, 0.0),
+            make_acc("free-100", "f@x.com", AccountTier::Free, 100.0, 100.0),
+        ];
+
+        let mut first_ids = Vec::new();
+        for _ in 0..8 {
+            let ordered = select_candidates(&accounts, &mut metrics, false, None);
+            first_ids.push(ordered[0].id.clone());
+            // Lower-tier or 0% accounts must never rotate ahead of ready Pro 90%.
+            assert_eq!(ordered[2].id, "pro-0");
+            assert_eq!(ordered[3].id, "free-100");
+        }
+        assert!(first_ids.iter().all(|id| id == "pro-90-a" || id == "pro-90-b"));
+        assert_eq!(first_ids[0], "pro-90-a");
+        assert_eq!(first_ids[1], "pro-90-b");
+        assert_eq!(first_ids[2], "pro-90-a");
+        assert_eq!(first_ids[3], "pro-90-b");
+
+        // Pro 10% still stays ahead of Free 100%.
+        let mixed = vec![
+            make_acc("pro-low", "p@x.com", AccountTier::Pro, 10.0, 10.0),
+            make_acc("free-full", "f@x.com", AccountTier::Free, 100.0, 100.0),
+        ];
+        for _ in 0..4 {
+            let ordered = select_candidates(&mixed, &mut metrics, false, None);
+            assert_eq!(ordered[0].id, "pro-low");
+        }
     }
 
     #[test]
@@ -1541,6 +2037,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gem_single.status(), 200);
+
+        // Authorized with ?key= query param and URL-encoded %3AcountTokens.
+        let gem_query_key = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1beta/models/{sample_model}%3AcountTokens?key=gs-test",
+                status.port
+            ))
+            .json(&json!({"contents": [{"role": "user", "parts": [{"text": "hello gemini"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gem_query_key.status(), 200);
+        let gct_json: Value = gem_query_key.json().await.unwrap();
+        assert!(gct_json["totalTokens"].as_u64().unwrap() > 0);
+
+        // Unauthenticated probe must not update last_activity_at.
+        let act_before = mgr.metrics.lock().unwrap().last_activity_at;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let bad_key = client
+            .get(format!("http://127.0.0.1:{}/v1/models?key=wrong", status.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_key.status(), 401);
+        let act_after = mgr.metrics.lock().unwrap().last_activity_at;
+        assert_eq!(act_before, act_after);
 
         let count_tok = client
             .post(format!(

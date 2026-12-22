@@ -423,10 +423,15 @@ actor EngineClient {
         guard let binaryURL = resolveBinaryURL() else {
             throw EngineClientError.binaryNotFound
         }
-        let created = try ServeSession(binaryURL: binaryURL)
-        serveSession = created
-        registry.setServe(process: created.process, stdin: created.stdinHandle)
-        return created
+        do {
+            let created = try ServeSession(binaryURL: binaryURL)
+            serveSession = created
+            registry.setServe(process: created.process, stdin: created.stdinHandle)
+            return created
+        } catch {
+            cachedBinaryURL = nil
+            throw error
+        }
     }
 
     private func runServeOrFallback<T: Decodable & Sendable>(
@@ -536,8 +541,11 @@ actor EngineClient {
     }
 
     private func resolveBinaryURL() -> URL? {
-        if let cachedBinaryURL {
-            return cachedBinaryURL
+        if let cached = cachedBinaryURL {
+            if FileManager.default.isExecutableFile(atPath: cached.path) {
+                return cached
+            }
+            cachedBinaryURL = nil
         }
         let resolved = Self.findBinaryURL()
         cachedBinaryURL = resolved
@@ -566,27 +574,34 @@ actor EngineClient {
             throw EngineClientError.binaryNotFound
         }
 
-        let (exitCode, stdoutData, stderrData) = try await executeProcess(
-            executable: binaryURL,
-            arguments: args,
-            trackAddProcess: trackAddProcess
-        )
-        let decoder = JSONDecoder()
-
-        if exitCode != 0 {
-            if let errPayload = try? decoder.decode(EngineErrorPayload.self, from: stdoutData) {
-                throw EngineClientError.commandFailed(errPayload.error)
-            }
-            let stdoutStr = String(data: stdoutData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let stderrStr = String(data: stderrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let msg = !stderrStr.isEmpty ? stderrStr : (!stdoutStr.isEmpty ? stdoutStr : "Exit code \(exitCode)")
-            throw EngineClientError.commandFailed(msg)
-        }
-
         do {
-            return try decoder.decode(T.self, from: stdoutData)
+            let (exitCode, stdoutData, stderrData) = try await executeProcess(
+                executable: binaryURL,
+                arguments: args,
+                trackAddProcess: trackAddProcess
+            )
+            let decoder = JSONDecoder()
+
+            if exitCode != 0 {
+                if let errPayload = try? decoder.decode(EngineErrorPayload.self, from: stdoutData) {
+                    throw EngineClientError.commandFailed(errPayload.error)
+                }
+                let stdoutStr = String(data: stdoutData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let stderrStr = String(data: stderrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let msg = !stderrStr.isEmpty ? stderrStr : (!stdoutStr.isEmpty ? stdoutStr : "Exit code \(exitCode)")
+                throw EngineClientError.commandFailed(msg)
+            }
+
+            do {
+                return try decoder.decode(T.self, from: stdoutData)
+            } catch {
+                throw EngineClientError.invalidJSON(error.localizedDescription)
+            }
+        } catch let err as EngineClientError {
+            throw err
         } catch {
-            throw EngineClientError.invalidJSON(error.localizedDescription)
+            cachedBinaryURL = nil
+            throw error
         }
     }
 

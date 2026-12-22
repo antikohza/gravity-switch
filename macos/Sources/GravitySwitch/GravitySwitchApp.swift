@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 final class WindowLifecycleState: ObservableObject {
@@ -10,7 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
     var onWillCloseMainWindow: (() -> Void)?
     var onShouldReopenMainWindow: (() -> Void)?
+    var efficientModeCancellable: AnyCancellable?
     private var closeObserver: NSObjectProtocol?
+    private var openObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -28,6 +31,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.onWillCloseMainWindow?()
             }
         }
+
+        openObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let window = note.object as? NSWindow else { return }
+            let isMainWindow = window.title == "GravitySwitch" || window.identifier?.rawValue == "main"
+            if isMainWindow {
+                self?.onShouldReopenMainWindow?()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -35,6 +50,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
         }
+        if let openObserver {
+            NotificationCenter.default.removeObserver(openObserver)
+            self.openObserver = nil
+        }
+        efficientModeCancellable?.cancel()
+        efficientModeCancellable = nil
         hotKeyManager?.unregister()
         onTerminate?()
     }
@@ -90,13 +111,6 @@ struct GravitySwitchApp: App {
                 proxyState.efficientMode = appState.efficientMode
                 proxyState.startIfConfigured()
                 wireDelegateCallbacks()
-            }
-            .onChange(of: appState.efficientMode) { _, newValue in
-                proxyState.efficientMode = newValue
-                if !newValue {
-                    NSApp.setActivationPolicy(.regular)
-                    windowLifecycle.isMainWindowOpen = true
-                }
             }
         }
         .windowToolbarStyle(.unified)
@@ -249,6 +263,27 @@ struct GravitySwitchApp: App {
                 NSApp.setActivationPolicy(.regular)
                 lifecycleRef.isMainWindowOpen = true
             }
+        }
+        if appDelegate.efficientModeCancellable == nil {
+            let stateRef = appState
+            let proxyRef = proxyState
+            let lifecycleRef = windowLifecycle
+            appDelegate.efficientModeCancellable = appState.$efficientMode
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { newValue in
+                    proxyRef.efficientMode = newValue
+                    if !newValue {
+                        NSApp.setActivationPolicy(.regular)
+                        lifecycleRef.isMainWindowOpen = true
+                        for window in NSApp.windows where window.canBecomeMain {
+                            window.makeKeyAndOrderFront(nil)
+                            break
+                        }
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    let _ = stateRef
+                }
         }
     }
 }

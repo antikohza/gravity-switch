@@ -300,6 +300,10 @@ final class AppState: ObservableObject {
     }
 
     func launchHeadlessDaemonAndQuit() {
+        guard !isSwitching else {
+            setNotice("Switch in progress, try again in a moment", isError: true)
+            return
+        }
         guard let binaryURL = EngineClient.findBinaryURL() else {
             setNotice("gravity-switch binary not found", isError: true)
             return
@@ -307,13 +311,18 @@ final class AppState: ObservableObject {
 
         let proc = Process()
         proc.executableURL = binaryURL
-        let args = [
+        var args = [
             "daemon",
             "--active-secs", "\(Int(activePollSecs))",
             "--pool-secs", "\(Int(poolPollSecs))",
             "--threshold", "\(Int(thresholdPct))",
-            "--family", watchFamily.rawValue
+            "--family", watchFamily.rawValue,
+            "--strategy", switchStrategy.rawValue
         ]
+        for email in excludedEmails.sorted() {
+            args.append("--exclude")
+            args.append(email)
+        }
         proc.arguments = args
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice

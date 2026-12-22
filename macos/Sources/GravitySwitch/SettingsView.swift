@@ -133,11 +133,36 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section("About") {
+                LabeledContent("Version") {
+                    Text(Self.appVersionLabel)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Accounts database") {
+                    Text("~/.gravity-switch/accounts.db")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 540)
+        .frame(width: 480, height: 610)
         .onAppear {
             launchAtLogin.refresh()
         }
+    }
+
+    private static var appVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let buildVersion = info?["CFBundleVersion"] as? String
+        if let buildVersion, !buildVersion.isEmpty {
+            return "\(shortVersion) (\(buildVersion))"
+        }
+        return shortVersion
     }
 }

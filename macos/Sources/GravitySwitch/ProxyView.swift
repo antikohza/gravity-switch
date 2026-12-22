@@ -324,14 +324,22 @@ struct ProxyView: View {
                 .foregroundStyle(.primary)
 
             Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 12) {
-                GridRow {
+                GridRow(alignment: .top) {
                     Text("Port")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    TextField("8045", text: $proxy.portText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12).monospacedDigit())
-                        .frame(width: 90)
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("8045", text: $proxy.portText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12).monospacedDigit())
+                            .frame(width: 90)
+                        if let portError = proxy.portError {
+                            Text(portError)
+                                .font(.caption)
+                                .foregroundStyle(Theme.statusDanger)
+                        }
+                    }
                 }
 
                 GridRow {

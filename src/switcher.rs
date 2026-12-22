@@ -124,15 +124,26 @@ pub fn unique_temp_path(path: &Path) -> PathBuf {
 }
 
 /// Atomically write `contents` to `path` with optional Unix file mode (e.g. `0o600`).
+/// Resolves symlinks so symlinked targets are updated in-place rather than clobbered,
+/// and cleans up the temporary file if `rename` fails.
 pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let resolved_target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Some(parent) = resolved_target.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    let tmp_path = unique_temp_path(path);
+    let tmp_path = unique_temp_path(&resolved_target);
 
-    {
+    let write_res: Result<()> = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -146,15 +157,24 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<(
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
+    if let Err(err) = fs::rename(&tmp_path, &resolved_target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                tmp_path.display(),
+                resolved_target.display()
+            )
+        });
+    }
 
     Ok(())
 }
@@ -166,8 +186,12 @@ pub fn update_app_storage_at(path: &Path, email: &str) -> Result<()> {
     let mut map: Map<String, Value> = if path.exists() {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse JSON in {}", path.display()))?
+        if raw.trim().is_empty() {
+            Map::new()
+        } else {
+            serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse JSON in {}", path.display()))?
+        }
     } else {
         Map::new()
     };
@@ -461,11 +485,14 @@ extern "C" {
 }
 
 fn is_pid_running_fast(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
         return false;
     }
     // SAFETY: signal 0 performs only existence/permission check.
-    let rc = unsafe { kill(pid as i32, 0) };
+    let rc = unsafe { kill(pid_i32, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
 }
 
@@ -484,49 +511,58 @@ fn wait_for_pids_exit(pids: &[u32], timeout: Duration) -> bool {
     !any_pid_alive(pids)
 }
 
+fn run_osascript_quit_with_timeout(app_name: &str, timeout: Duration) -> bool {
+    let script = format!(r#"quit app "{}""#, app_name);
+    let Ok(mut child) = Command::new("osascript").args(["-e", &script]).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 fn stop_running_antigravity_apps_and_servers() -> (Vec<PathBuf>, Vec<u32>) {
     let (apps, old_ls_pids) = find_running_apps_and_servers();
     let mut bundles_to_relaunch: BTreeSet<PathBuf> = BTreeSet::new();
 
-    let mut osascript_all_ok = true;
     for app in &apps {
         bundles_to_relaunch.insert(app.bundle_path.clone());
-        let script = format!(r#"quit app "{}""#, app.app_name);
-        let ok = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            osascript_all_ok = false;
-        }
+        let _ = run_osascript_quit_with_timeout(&app.app_name, Duration::from_millis(2500));
     }
 
-    let mut clean_app_exit = apps.is_empty();
     if !apps.is_empty() {
         let all_app_pids: Vec<u32> = apps.iter().flat_map(|a| a.pids.iter().copied()).collect();
-        if wait_for_pids_exit(&all_app_pids, Duration::from_secs(3)) {
-            clean_app_exit = true;
-        } else {
+        if !wait_for_pids_exit(&all_app_pids, Duration::from_secs(3)) {
             for pid in &all_app_pids {
                 let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
             }
-            if wait_for_pids_exit(&all_app_pids, Duration::from_millis(1500)) {
-                clean_app_exit = true;
-            } else {
+            if !wait_for_pids_exit(&all_app_pids, Duration::from_millis(1500)) {
                 for pid in &all_app_pids {
                     let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).output();
                 }
-                clean_app_exit = wait_for_pids_exit(&all_app_pids, Duration::from_millis(500));
+                let _ = wait_for_pids_exit(&all_app_pids, Duration::from_millis(500));
             }
         }
     }
 
-    if old_ls_pids.is_empty() && osascript_all_ok && clean_app_exit {
-        return (bundles_to_relaunch.into_iter().collect(), old_ls_pids);
-    }
-
-    // Ensure any leftover language_server processes are stopped before credential write.
+    // Ensure any leftover language_server processes are stopped before credential write
+    // (always check after app PIDs exit in case a helper spawned late).
     let remaining_ls = find_language_server_pids();
     if !remaining_ls.is_empty() {
         for pid in &remaining_ls {
@@ -841,6 +877,50 @@ mod tests {
         let b = unique_temp_path(&target);
         assert_ne!(a, b);
         assert!(a.file_name().unwrap().to_str().unwrap().contains(".tmp."));
+    }
+
+    #[test]
+    fn write_atomic_preserves_symlink_and_cleans_temp_on_error() {
+        let dir = make_temp_dir("symlink");
+        let real_file = dir.join("real.json");
+        let link_file = dir.join("link.json");
+        fs::write(&real_file, b"old").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        write_atomic(&link_file, b"new", Some(0o600)).unwrap();
+        assert!(fs::symlink_metadata(&link_file)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), "new");
+
+        // Renaming onto an existing directory fails; temp file must be cleaned up.
+        let subdir = dir.join("occupied_dir");
+        fs::create_dir(&subdir).unwrap();
+        assert!(write_atomic(&subdir, b"secret", Some(0o600)).is_err());
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_empty_zero_byte_app_storage() {
+        let dir = make_temp_dir("empty_storage");
+        let path = dir.join("app_storage.json");
+        fs::write(&path, b"").unwrap();
+
+        update_app_storage_at(&path, "fresh@example.com").unwrap();
+        assert_eq!(
+            read_active_email_from_app_storage_at(&path).as_deref(),
+            Some("fresh@example.com")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

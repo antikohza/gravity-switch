@@ -105,22 +105,42 @@ extern "C" {
 }
 
 fn is_pid_running_fast(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
         return false;
     }
     // SAFETY: signal 0 performs only existence/permission check.
-    let rc = unsafe { kill(pid as i32, 0) };
+    let rc = unsafe { kill(pid_i32, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
 }
 
-/// Check if a process ID is alive AND actually a `language_server` process.
+/// Parse `ps -o state=,comm=` output and return true only if non-zombie and `language_server`.
+pub fn is_ps_row_live_language_server(ps_output: &str) -> bool {
+    let trimmed = ps_output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(state) = parts.next() else {
+        return false;
+    };
+    if state.starts_with('Z') {
+        return false;
+    }
+    let rest = trimmed[state.len()..].trim();
+    rest.contains("language_server")
+}
+
+/// Check if a process ID is alive, non-zombie, AND actually a `language_server` process.
 /// Checks `kill(pid, 0)` first so dead PIDs never spawn `ps -p`.
 pub fn is_pid_alive(pid: u32) -> bool {
     if !is_pid_running_fast(pid) {
         return false;
     }
     let Ok(out) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .args(["-p", &pid.to_string(), "-o", "state=,comm="])
         .output()
     else {
         return false;
@@ -128,8 +148,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if !out.status.success() {
         return false;
     }
-    let comm = String::from_utf8_lossy(&out.stdout);
-    comm.contains("language_server")
+    is_ps_row_live_language_server(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Read valid `DaemonInfo` entries from `daemon_dir` whose mtime >= `min_mtime`
@@ -147,10 +166,12 @@ pub fn read_daemon_infos_since(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
         if let Some(cutoff) = min_mtime {
             if mtime < cutoff {
                 continue;
@@ -527,5 +548,14 @@ mod tests {
         assert!(verify_auth_status_matches_email(&invalid_auth, "bob@example.com").is_err());
 
         assert!(verify_auth_status_matches_email(&json!({}), "bob@example.com").is_ok());
+    }
+
+    #[test]
+    fn rejects_zombie_language_server_in_ps_output() {
+        assert!(!is_ps_row_live_language_server("Z   /Applications/Antigravity.app/Contents/Resources/bin/language_server"));
+        assert!(!is_ps_row_live_language_server("Z+  language_server"));
+        assert!(is_ps_row_live_language_server("S   /Applications/Antigravity.app/Contents/Resources/bin/language_server"));
+        assert!(!is_ps_row_live_language_server("S   /usr/bin/python3"));
+        assert!(!is_ps_row_live_language_server(""));
     }
 }
