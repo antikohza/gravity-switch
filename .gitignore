@@ -1,0 +1,26 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Swift / macOS build artifacts
+macos/.build/
+macos/.swiftpm/
+*.app/
+*.dSYM/
+
+# Local databases, logs, and secrets
+*.db
+*.db-*
+*.migrating*
+*.log
+.env
+.env.*
+!.env.example
+oauth.env
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
