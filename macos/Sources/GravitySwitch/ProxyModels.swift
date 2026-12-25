@@ -73,6 +73,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
     let idleTimeoutSecs: Int
     let idleRemainingSecs: Int?
     let cooldowns: [ProxyCooldownEntry]
+    let pinnedAccount: String?
+    let strictPin: Bool
     let revision: Int
     let unchanged: Bool
 
@@ -97,6 +99,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
         idleTimeoutSecs: 1800,
         idleRemainingSecs: nil,
         cooldowns: [],
+        pinnedAccount: nil,
+        strictPin: false,
         revision: 0,
         unchanged: false
     )
@@ -122,6 +126,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
         case idleTimeoutSecs = "idle_timeout_secs"
         case idleRemainingSecs = "idle_remaining_secs"
         case cooldowns
+        case pinnedAccount = "pinned_account"
+        case strictPin = "strict_pin"
         case revision
         case unchanged
     }
@@ -147,6 +153,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
         idleTimeoutSecs: Int,
         idleRemainingSecs: Int?,
         cooldowns: [ProxyCooldownEntry],
+        pinnedAccount: String? = nil,
+        strictPin: Bool = false,
         revision: Int = 0,
         unchanged: Bool = false
     ) {
@@ -170,6 +178,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
         self.idleTimeoutSecs = idleTimeoutSecs
         self.idleRemainingSecs = idleRemainingSecs
         self.cooldowns = cooldowns
+        self.pinnedAccount = pinnedAccount
+        self.strictPin = strictPin
         self.revision = revision
         self.unchanged = unchanged
     }
@@ -196,6 +206,8 @@ struct ProxyStatusPayload: Codable, Equatable, Sendable {
         idleTimeoutSecs = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSecs) ?? 0
         idleRemainingSecs = try c.decodeIfPresent(Int.self, forKey: .idleRemainingSecs)
         cooldowns = try c.decodeIfPresent([ProxyCooldownEntry].self, forKey: .cooldowns) ?? []
+        pinnedAccount = try c.decodeIfPresent(String.self, forKey: .pinnedAccount)
+        strictPin = try c.decodeIfPresent(Bool.self, forKey: .strictPin) ?? false
         revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 0
         unchanged = try c.decodeIfPresent(Bool.self, forKey: .unchanged) ?? false
     }

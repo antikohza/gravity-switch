@@ -359,22 +359,63 @@ fn apply_active_email_override(accounts: &mut [Account], app_email: Option<&str>
     }
 }
 
-fn prune_and_build_excluded_emails(
+fn build_excluded_emails_with_static_and_pin(
     accounts: &[Account],
     failed_cooldowns: &mut HashMap<String, Instant>,
     drained_cooldowns: &mut HashMap<String, Instant>,
+    static_excluded: &[String],
+    pinned_proxy_email: Option<&str>,
 ) -> Vec<String> {
     let now = Instant::now();
     failed_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < FAILED_COOLDOWN_SECS);
     drained_cooldowns.retain(|_, t| now.duration_since(*t).as_secs() < DRAINED_COOLDOWN_SECS);
 
-    let mut excluded_emails: Vec<String> = drained_cooldowns.keys().cloned().collect();
+    let mut excluded_emails: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !excluded_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            excluded_emails.push(trimmed.to_ascii_lowercase());
+        }
+    };
+
+    for email in drained_cooldowns.keys() {
+        push_unique(email);
+    }
     for acc in accounts {
         if failed_cooldowns.contains_key(&acc.id) {
-            excluded_emails.push(acc.email.clone());
+            push_unique(&acc.email);
         }
     }
+    for email in static_excluded {
+        push_unique(email);
+    }
+    if let Some(pinned) = pinned_proxy_email {
+        push_unique(pinned);
+    }
     excluded_emails
+}
+
+fn prune_and_build_excluded_emails(
+    db_path: &Path,
+    accounts: &[Account],
+    failed_cooldowns: &mut HashMap<String, Instant>,
+    drained_cooldowns: &mut HashMap<String, Instant>,
+    static_excluded: &[String],
+) -> Vec<String> {
+    let pinned_proxy_email = db::get_proxy_pin(db_path).ok().and_then(|(email, _)| email);
+    build_excluded_emails_with_static_and_pin(
+        accounts,
+        failed_cooldowns,
+        drained_cooldowns,
+        static_excluded,
+        pinned_proxy_email.as_deref(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,6 +425,7 @@ async fn switch_to_best_from_pool(
     pool: &[Account],
     active: &Account,
     config: &DaemonConfig,
+    strategy: SwitchStrategy,
     failed_cooldowns: &mut HashMap<String, Instant>,
     drained_cooldowns: &mut HashMap<String, Instant>,
     excluded_emails: &mut Vec<String>,
@@ -395,7 +437,7 @@ async fn switch_to_best_from_pool(
         config.prefer_pro,
         config.switch_threshold_pct,
         config.watch_family,
-        SwitchStrategy::HighestQuota,
+        strategy,
         excluded_emails,
     ) {
         if perform_switch(
@@ -425,7 +467,7 @@ async fn switch_to_best_from_pool(
 }
 
 /// Instant auto-switch:
-/// 1. Pick best cached READY candidate (skipping failed & drained cooldowns).
+/// 1. Pick best cached READY candidate (skipping failed & drained cooldowns, static excludes, and pinned proxy account).
 /// 2. Live-verify ONLY that single candidate (~250-400ms) and switch immediately if READY.
 /// 3. Only poll the full pool if the top candidate is stale/blocked or cache is empty.
 #[allow(clippy::too_many_arguments)]
@@ -435,12 +477,19 @@ async fn try_instant_auto_switch(
     cached_accounts: &[Account],
     active: &Account,
     config: &DaemonConfig,
+    strategy: SwitchStrategy,
+    static_excluded: &[String],
     failed_cooldowns: &mut HashMap<String, Instant>,
     drained_cooldowns: &mut HashMap<String, Instant>,
     reason: &str,
 ) {
-    let mut excluded_emails =
-        prune_and_build_excluded_emails(cached_accounts, failed_cooldowns, drained_cooldowns);
+    let mut excluded_emails = prune_and_build_excluded_emails(
+        db_path,
+        cached_accounts,
+        failed_cooldowns,
+        drained_cooldowns,
+        static_excluded,
+    );
 
     // Fast path: live-verify only the top cached candidate(s).
     while let Some(cand) = pick_best_candidate_with_strategy(
@@ -449,7 +498,7 @@ async fn try_instant_auto_switch(
         config.prefer_pro,
         config.switch_threshold_pct,
         config.watch_family,
-        SwitchStrategy::HighestQuota,
+        strategy,
         &excluded_emails,
     ) {
         let verified = quota::poll_account(client, cand).await;
@@ -500,12 +549,23 @@ async fn try_instant_auto_switch(
         }
     }
 
+    // Re-read proxy pin after the async pool poll in case the user pinned an account mid-poll.
+    if let Ok((Some(pinned), _)) = db::get_proxy_pin(db_path) {
+        if !excluded_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&pinned))
+        {
+            excluded_emails.push(pinned.to_ascii_lowercase());
+        }
+    }
+
     switch_to_best_from_pool(
         client,
         db_path,
         &fresh_pool,
         active,
         config,
+        strategy,
         failed_cooldowns,
         drained_cooldowns,
         &mut excluded_emails,
@@ -514,10 +574,21 @@ async fn try_instant_auto_switch(
     .await;
 }
 
+/// Run the background monitor loop with default strategy (`HighestQuota`) and no extra excludes.
+pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
+    run_daemon_with_options(db_path, config, SwitchStrategy::HighestQuota, Vec::new()).await
+}
+
 /// Run the background monitor loop:
 /// - Active account polled every `config.active_poll_secs` (default 5s)
 /// - Full pool polled every `config.pool_poll_secs` (default 60s)
-pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
+/// - Always excludes any dedicated proxy-pinned account from desktop auto-switching.
+pub async fn run_daemon_with_options(
+    db_path: PathBuf,
+    config: DaemonConfig,
+    strategy: SwitchStrategy,
+    excluded_emails: Vec<String>,
+) -> Result<()> {
     let _lock = acquire_daemon_lock(&db_path)?;
 
     if let Some(app_email) = switcher::read_active_email_from_app_storage() {
@@ -539,11 +610,13 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
     let mut drained_cooldowns: HashMap<String, Instant> = HashMap::new();
 
     eprintln!(
-        "gravity-switch daemon started (active={}s, pool={}s, threshold={:.1}%, family={}, auto_switch={}, auto_resume={})",
+        "gravity-switch daemon started (active={}s, pool={}s, threshold={:.1}%, family={}, strategy={}, excluded={}, auto_switch={}, auto_resume={})",
         config.active_poll_secs,
         config.pool_poll_secs,
         config.switch_threshold_pct,
         config.watch_family,
+        strategy,
+        excluded_emails.len(),
         config.auto_switch,
         config.auto_resume
     );
@@ -586,10 +659,12 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                 if config.auto_switch {
                     if let Some(active) = updated.iter().find(|a| a.is_active) {
                         if let Some(reason) = should_auto_switch(active, config.switch_threshold_pct, config.watch_family) {
-                            let mut excluded_emails = prune_and_build_excluded_emails(
+                            let mut effective_excluded = prune_and_build_excluded_emails(
+                                &db_path,
                                 &updated,
                                 &mut failed_cooldowns,
                                 &mut drained_cooldowns,
+                                &excluded_emails,
                             );
                             switch_to_best_from_pool(
                                 &client,
@@ -597,9 +672,10 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                                 &updated,
                                 active,
                                 &config,
+                                strategy,
                                 &mut failed_cooldowns,
                                 &mut drained_cooldowns,
-                                &mut excluded_emails,
+                                &mut effective_excluded,
                                 &reason,
                             )
                             .await;
@@ -650,6 +726,8 @@ pub async fn run_daemon(db_path: PathBuf, config: DaemonConfig) -> Result<()> {
                             &accounts,
                             &polled,
                             &config,
+                            strategy,
+                            &excluded_emails,
                             &mut failed_cooldowns,
                             &mut drained_cooldowns,
                             &reason,
@@ -861,7 +939,13 @@ mod tests {
                 .unwrap_or(now),
         );
 
-        let excluded = prune_and_build_excluded_emails(&accounts, &mut failed, &mut drained);
+        let excluded = build_excluded_emails_with_static_and_pin(
+            &accounts,
+            &mut failed,
+            &mut drained,
+            &[],
+            None,
+        );
         assert!(failed.contains_key("1"));
         assert!(drained.contains_key("fresh_drained@x.com"));
         assert!(excluded.iter().any(|e| e == "fresh_fail@x.com"));
@@ -872,5 +956,55 @@ mod tests {
             assert!(!excluded.iter().any(|e| e == "expired_fail@x.com"));
             assert!(!excluded.iter().any(|e| e == "expired_drained@x.com"));
         }
+    }
+
+    #[test]
+    fn test_pinned_proxy_account_excluded_from_auto_switch_even_at_100_pct() {
+        let active = make_acc("1", "active@x.com", AccountTier::Pro, AccountStatus::Ready, 1.0, 1.0, 1.0);
+        let pinned_proxy = make_acc("2", "proxy@x.com", AccountTier::Ultra, AccountStatus::Ready, 100.0, 100.0, 100.0);
+        let backup = make_acc("3", "backup@x.com", AccountTier::Pro, AccountStatus::Ready, 60.0, 60.0, 60.0);
+        let accounts = vec![active.clone(), pinned_proxy, backup];
+
+        let mut failed = HashMap::new();
+        let mut drained = HashMap::new();
+        let excluded = build_excluded_emails_with_static_and_pin(
+            &accounts,
+            &mut failed,
+            &mut drained,
+            &[],
+            Some("PROXY@X.COM"),
+        );
+        assert!(excluded.iter().any(|e| e == "proxy@x.com"));
+
+        let picked = pick_best_candidate_with_strategy(
+            &accounts,
+            Some(&active.id),
+            true,
+            5.0,
+            WatchFamily::Both,
+            SwitchStrategy::HighestQuota,
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(picked.email, "backup@x.com");
+
+        // Also confirm static CLI excludes are honored alongside the pinned proxy account.
+        let excluded_with_static = build_excluded_emails_with_static_and_pin(
+            &accounts,
+            &mut failed,
+            &mut drained,
+            &["BACKUP@x.com".to_string()],
+            Some("proxy@x.com"),
+        );
+        assert!(pick_best_candidate_with_strategy(
+            &accounts,
+            Some(&active.id),
+            true,
+            5.0,
+            WatchFamily::Both,
+            SwitchStrategy::HighestQuota,
+            &excluded_with_static,
+        )
+        .is_none());
     }
 }

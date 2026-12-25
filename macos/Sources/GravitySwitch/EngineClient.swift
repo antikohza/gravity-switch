@@ -320,7 +320,9 @@ actor EngineClient {
         apiKey: String,
         modelAliases: [String: String],
         idleTimeoutSecs: Int = 0,
-        maxLogs: Int? = nil
+        maxLogs: Int? = nil,
+        pinnedAccount: String? = nil,
+        strictPin: Bool = false
     ) async throws -> ProxyStatusPayload {
         var req: [String: Any] = [
             "id": allocID(),
@@ -329,10 +331,36 @@ actor EngineClient {
             "lan_access": lanAccess,
             "api_key": apiKey,
             "model_aliases": modelAliases,
-            "idle_timeout_secs": idleTimeoutSecs
+            "idle_timeout_secs": idleTimeoutSecs,
+            "strict_pin": strictPin
         ]
         if let maxLogs {
             req["max_logs"] = maxLogs
+        }
+        if let pinnedAccount {
+            let trimmed = pinnedAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                req["pinned_account"] = trimmed
+            }
+        }
+        return try await runServeOrFallback(
+            requestDict: req,
+            fallbackArgs: ["proxy", "status", "--json"],
+            allowRetry: false
+        )
+    }
+
+    func proxySetPin(email: String?, strict: Bool) async throws -> ProxyStatusPayload {
+        var req: [String: Any] = [
+            "id": allocID(),
+            "cmd": "proxy-set-pin",
+            "strict": strict
+        ]
+        if let email {
+            let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                req["email"] = trimmed
+            }
         }
         return try await runServeOrFallback(
             requestDict: req,

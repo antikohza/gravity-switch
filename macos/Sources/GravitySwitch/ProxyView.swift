@@ -14,6 +14,7 @@ private final class ProxyViewUIState: ObservableObject {
 
 struct ProxyView: View {
     @ObservedObject var proxy: ProxyState
+    var availableEmails: [String] = []
     @StateObject private var ui = ProxyViewUIState()
 
     var body: some View {
@@ -66,11 +67,17 @@ struct ProxyView: View {
                         .frame(width: 7, height: 7)
 
                     if proxy.status.running {
+                        let pinPart: String = {
+                            let trimmed = proxy.pinnedAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return "" }
+                            let suffix = proxy.strictPin ? " strict" : ""
+                            return " · pinned \(Theme.emailHandle(trimmed))\(suffix)"
+                        }()
                         let idlePart = proxy.status.idleRemainingSecs.map {
                             " · idle stop in \(Theme.formatDurationShort(TimeInterval($0)))"
                         } ?? ""
                         Text(
-                            "Running on \(proxy.status.bindAddr) · \(proxy.status.eligibleAccounts) accounts\(idlePart)"
+                            "Running on \(proxy.status.bindAddr) · \(proxy.status.eligibleAccounts) accounts\(pinPart)\(idlePart)"
                         )
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -398,11 +405,46 @@ struct ProxyView: View {
                 }
 
                 GridRow {
+                    Text("Account")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Picker("Proxy account", selection: Binding(
+                        get: { selectedAccountTag },
+                        set: { val in
+                            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                            proxy.setPinnedAccount(trimmed.isEmpty ? nil : trimmed)
+                        }
+                    )) {
+                        Text("Pool (All ready)").tag("")
+                        ForEach(mergedAvailableEmails, id: \.self) { email in
+                            Text(email).tag(email)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 260)
+                }
+
+                GridRow {
+                    Text("Strict")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Toggle("Never fall back to other accounts", isOn: Binding(
+                        get: { proxy.pinnedAccount.isEmpty ? false : proxy.strictPin },
+                        set: { val in
+                            proxy.setPinnedAccount(proxy.pinnedAccount, strict: val)
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                    .disabled(proxy.pinnedAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                GridRow {
                     Text("Idle auto-stop")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Picker("Idle auto-stop", selection: $proxy.idleTimeoutSecs) {
-                        Text("Off").tag(0)
+                        Text("24/7").tag(0)
                         Text("15m").tag(900)
                         Text("30m").tag(1800)
                         Text("60m").tag(3600)
@@ -620,6 +662,33 @@ struct ProxyView: View {
                 }
             }
         }
+    }
+
+    private var selectedAccountTag: String {
+        let currentPin = proxy.pinnedAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentPin.isEmpty else { return "" }
+        if let match = mergedAvailableEmails.first(where: { $0.caseInsensitiveCompare(currentPin) == .orderedSame }) {
+            return match
+        }
+        return currentPin
+    }
+
+    private var mergedAvailableEmails: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in availableEmails {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        let currentPin = proxy.pinnedAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentPin.isEmpty, seen.insert(currentPin.lowercased()).inserted {
+            result.insert(currentPin, at: 0)
+        }
+        return result
     }
 
     private func statItem(label: String, value: String, color: Color = .primary, sub: String? = nil) -> some View {

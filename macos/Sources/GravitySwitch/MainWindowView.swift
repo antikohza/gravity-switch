@@ -148,6 +148,23 @@ struct MainWindowView: View {
         } message: { email in
             Text("This removes \(email) from GravitySwitch's local account database.")
         }
+        .confirmationDialog(
+            "Switch to Proxy Account?",
+            isPresented: Binding(
+                get: { state.confirmingPinnedSwitchEmail != nil },
+                set: { if !$0 { state.confirmingPinnedSwitchEmail = nil } }
+            ),
+            presenting: state.confirmingPinnedSwitchEmail
+        ) { _ in
+            Button("Switch Anyway") {
+                state.confirmPinnedSwitch()
+            }
+            Button("Cancel", role: .cancel) {
+                state.confirmingPinnedSwitchEmail = nil
+            }
+        } message: { email in
+            Text("\(email) is reserved for local Reverse Proxy use. Switching Antigravity desktop to it will share its quota.")
+        }
         .onAppear {
             state.start()
         }
@@ -324,7 +341,8 @@ struct MainWindowView: View {
                 List(state.filteredAccounts, selection: accountSelection) { account in
                     AccountListRow(
                         account: account,
-                        isExcluded: state.isExcluded(account.email)
+                        isExcluded: state.isExcluded(account.email),
+                        isPinnedProxy: state.isReservedForProxy(account.email)
                     )
                     .tag(account.id)
                     .contextMenu {
@@ -341,6 +359,16 @@ struct MainWindowView: View {
 
                         Button(state.isExcluded(account.email) ? "Resume Auto-Switch" : "Pause Auto-Switch") {
                             state.toggleExcluded(account.email)
+                        }
+
+                        if state.isReservedForProxy(account.email) {
+                            Button("Release Proxy Account") {
+                                state.requestSetProxyPin(email: nil, strict: false)
+                            }
+                        } else {
+                            Button("Use as Proxy Account") {
+                                state.requestSetProxyPin(email: account.email, strict: state.pinnedProxyStrict)
+                            }
                         }
 
                         Button("Edit Note…") {
@@ -378,7 +406,7 @@ struct MainWindowView: View {
             case .pool:
                 PoolOverviewView(state: state)
             case .proxy:
-                ProxyView(proxy: proxyState)
+                ProxyView(proxy: proxyState, availableEmails: state.accounts.map(\.email))
             case .history:
                 SwitchHistoryView(state: state)
             case .none:
@@ -623,6 +651,30 @@ struct MainWindowView: View {
                 }
 
                 GridRow {
+                    Text("Proxy Role")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Text(state.isReservedForProxy(account.email) ? "Dedicated Proxy" : "Standard Pool")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+                        if state.isReservedForProxy(account.email) {
+                            Button("Release Proxy Account") {
+                                state.requestSetProxyPin(email: nil, strict: false)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12))
+                        } else {
+                            Button("Use as Proxy Account") {
+                                state.requestSetProxyPin(email: account.email, strict: state.pinnedProxyStrict)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12))
+                        }
+                    }
+                }
+
+                GridRow {
                     Text("Note")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -659,6 +711,7 @@ struct MainWindowView: View {
 private struct AccountListRow: View {
     let account: AccountSummary
     let isExcluded: Bool
+    let isPinnedProxy: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -669,6 +722,12 @@ private struct AccountListRow: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if isPinnedProxy {
+                    Text("Proxy")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
 
                 if isExcluded {
                     Text("Paused")

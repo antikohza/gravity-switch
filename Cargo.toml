@@ -1,6 +1,6 @@
 [package]
 name = "gravity-switch"
-version = "0.9.2"
+version = "0.9.4"
 edition = "2021"
 description = "Fast, tiny-footprint Rust CLI, daemon, and TUI for Antigravity quota polling, auto-switching, and Cascade continuation"
 

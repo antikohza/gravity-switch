@@ -51,8 +51,13 @@ final class AppState: ObservableObject {
     @Published var overviewMode: OverviewMode = .none
     @Published var isAddingAccount: Bool = false
     @Published var addAccountError: String?
+    @Published var pinnedProxyEmail: String?
+    @Published var pinnedProxyStrict: Bool = false
+    @Published var confirmingPinnedSwitchEmail: String?
     @Published var notice: AppNotice?
     @Published var switchHistory: [SwitchHistoryEntry] = []
+
+    var onSetProxyPin: ((String?, Bool) -> Void)?
 
     // Persisted settings & per-account metadata
     @Published var watchFamily: WatchFamily {
@@ -214,6 +219,7 @@ final class AppState: ObservableObject {
         let eligible = accounts.filter { acc in
             !acc.isActive
                 && !isExcluded(acc.email)
+                && !isReservedForProxy(acc.email)
                 && acc.status.isReady
                 && acc.hasQuotaData(for: watchFamily)
                 && acc.minQuota(for: watchFamily) > thresholdPct
@@ -319,7 +325,11 @@ final class AppState: ObservableObject {
             "--family", watchFamily.rawValue,
             "--strategy", switchStrategy.rawValue
         ]
-        for email in excludedEmails.sorted() {
+        var combinedExcluded = excludedEmails
+        if let pinned = pinnedProxyEmail {
+            combinedExcluded.insert(pinned)
+        }
+        for email in combinedExcluded.sorted() {
             args.append("--exclude")
             args.append(email)
         }
@@ -356,6 +366,27 @@ final class AppState: ObservableObject {
 
     func isExcluded(_ email: String) -> Bool {
         excludedEmails.contains(email.lowercased())
+    }
+
+    func isReservedForProxy(_ email: String) -> Bool {
+        guard let pinnedProxyEmail else { return false }
+        return pinnedProxyEmail == email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func applyProxyPin(email: String?, strict: Bool) {
+        let normalized = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effective = (normalized?.isEmpty == false) ? normalized : nil
+        if pinnedProxyEmail != effective {
+            pinnedProxyEmail = effective
+        }
+        let effectiveStrict = effective != nil ? strict : false
+        if pinnedProxyStrict != effectiveStrict {
+            pinnedProxyStrict = effectiveStrict
+        }
+    }
+
+    func requestSetProxyPin(email: String?, strict: Bool = false) {
+        onSetProxyPin?(email, strict)
     }
 
     func toggleExcluded(_ email: String) {
@@ -410,11 +441,21 @@ final class AppState: ObservableObject {
         }
     }
 
-    func switchTo(email: String) {
+    func switchTo(email: String, force: Bool = false) {
         guard !isSwitching else { return }
+        if !force && isReservedForProxy(email) {
+            confirmingPinnedSwitchEmail = email
+            return
+        }
         Task {
             await performSwitch(email: email, reason: "Manual")
         }
+    }
+
+    func confirmPinnedSwitch() {
+        guard let email = confirmingPinnedSwitchEmail else { return }
+        confirmingPinnedSwitchEmail = nil
+        switchTo(email: email, force: true)
     }
 
     func switchSelected() {
@@ -474,6 +515,9 @@ final class AppState: ObservableObject {
                     active5hSamples.removeValue(forKey: email.lowercased())
                     failedCooldowns.removeValue(forKey: email)
                     drainedCooldowns.removeValue(forKey: email.lowercased())
+                    if isReservedForProxy(email) {
+                        applyProxyPin(email: nil, strict: false)
+                    }
                     poolStats = PoolStats.compute(from: accounts)
                     readyCount = poolStats.readyCount
                     blockedCount = poolStats.blockedCount
@@ -691,6 +735,7 @@ final class AppState: ObservableObject {
             accounts = nextAccounts
             poolStats = PoolStats.compute(from: nextAccounts)
         }
+        applyProxyPin(email: payload.pinnedAccount, strict: payload.strictPin)
         if let active = nextAccounts.first(where: { $0.isActive }), let g5 = active.gemini5h {
             let key = active.email.lowercased()
             var list = active5hSamples[key] ?? []
@@ -758,12 +803,14 @@ final class AppState: ObservableObject {
         drainedCooldowns = drainedCooldowns.filter { now.timeIntervalSince($0.value) < drainedCooldownSeconds }
 
         let activeKey = active.email.lowercased()
-        let activeExcluded = Array(
-            excludedEmails
-                .union(failedCooldowns.keys.map { $0.lowercased() })
-                .union(drainedCooldowns.keys.map { $0.lowercased() })
-                .union([activeKey])
-        )
+        var excludedSet = excludedEmails
+            .union(failedCooldowns.keys.map { $0.lowercased() })
+            .union(drainedCooldowns.keys.map { $0.lowercased() })
+            .union([activeKey])
+        if let pinned = pinnedProxyEmail {
+            excludedSet.insert(pinned)
+        }
+        let activeExcluded = Array(excludedSet)
 
         let hasCandidate = accounts.contains { acc in
             let key = acc.email.lowercased()
@@ -866,10 +913,14 @@ final class AppState: ObservableObject {
         defer { isSwitching = false }
 
         do {
+            var nextExcluded = excludedEmails
+            if let pinned = pinnedProxyEmail {
+                nextExcluded.insert(pinned)
+            }
             let res = try await client.switchNext(
                 family: watchFamily,
                 strategy: switchStrategy,
-                excludedEmails: Array(excludedEmails),
+                excludedEmails: Array(nextExcluded),
                 autoResume: true
             )
             switchEpoch += 1

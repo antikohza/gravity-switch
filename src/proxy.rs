@@ -57,10 +57,27 @@ pub struct ProxyConfig {
     pub idle_timeout_secs: u64,
     #[serde(default)]
     pub max_logs: Option<usize>,
+    #[serde(default)]
+    pub pinned_account: Option<String>,
+    #[serde(default)]
+    pub strict_pin: bool,
 }
 
 fn default_port() -> u16 {
     8045
+}
+
+fn normalize_pin_email(email: Option<String>) -> Option<String> {
+    email
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_pin(email: Option<String>, strict: bool) -> (Option<String>, bool) {
+    match normalize_pin_email(email) {
+        Some(e) => (Some(e), strict),
+        None => (None, false),
+    }
 }
 
 impl Default for ProxyConfig {
@@ -72,6 +89,8 @@ impl Default for ProxyConfig {
             model_aliases: HashMap::new(),
             idle_timeout_secs: 0,
             max_logs: None,
+            pinned_account: None,
+            strict_pin: false,
         }
     }
 }
@@ -125,6 +144,10 @@ pub struct ProxyStatusPayload {
     pub idle_timeout_secs: u64,
     pub idle_remaining_secs: Option<u64>,
     pub cooldowns: Vec<ProxyCooldownEntry>,
+    #[serde(default)]
+    pub pinned_account: Option<String>,
+    #[serde(default)]
+    pub strict_pin: bool,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -280,6 +303,8 @@ impl ProxyMetrics {
             idle_timeout_secs: self.config.idle_timeout_secs,
             idle_remaining_secs,
             cooldowns,
+            pinned_account: self.config.pinned_account.clone(),
+            strict_pin: self.config.strict_pin,
             revision: self.revision,
             unchanged,
         }
@@ -424,7 +449,28 @@ impl Default for ProxyManager {
     }
 }
 
-fn count_eligible_accounts(db_path: &std::path::Path) -> usize {
+fn is_account_proxy_usable(a: &Account) -> bool {
+    a.status.is_ready() && !a.is_token_corrupt() && !a.token.refresh_token.trim().is_empty()
+}
+
+fn count_eligible_accounts(
+    db_path: &std::path::Path,
+    pinned_account: Option<&str>,
+    strict_pin: bool,
+) -> usize {
+    if strict_pin {
+        if let Some(pinned) = pinned_account {
+            return db::load_accounts(db_path)
+                .map(|accounts| {
+                    usize::from(
+                        accounts
+                            .iter()
+                            .any(|a| a.email.eq_ignore_ascii_case(pinned) && is_account_proxy_usable(a)),
+                    )
+                })
+                .unwrap_or(0);
+        }
+    }
     db::count_eligible_accounts(db_path).unwrap_or(0)
 }
 
@@ -462,8 +508,11 @@ impl ProxyManager {
 
         let mut cfg = config;
         cfg.port = actual_port;
+        let (norm_pin, norm_strict) = normalize_pin(cfg.pinned_account.take(), cfg.strict_pin);
+        cfg.pinned_account = norm_pin;
+        cfg.strict_pin = norm_strict;
         let idle_timeout_secs = cfg.idle_timeout_secs;
-        let eligible = count_eligible_accounts(&db_path);
+        let eligible = count_eligible_accounts(&db_path, cfg.pinned_account.as_deref(), cfg.strict_pin);
         *self.db_path.lock().unwrap() = Some(db_path.clone());
         self.account_cache.lock().unwrap().invalidate();
 
@@ -565,7 +614,20 @@ impl ProxyManager {
     ) -> ProxyStatusPayload {
         let maybe_db = self.db_path.lock().unwrap().clone();
         if let Some(ref p) = maybe_db {
-            let eligible = count_eligible_accounts(p);
+            if let Ok((db_pin, db_strict)) = db::get_proxy_pin(p) {
+                let (norm_pin, norm_strict) = normalize_pin(db_pin, db_strict);
+                let mut m = self.metrics.lock().unwrap();
+                if m.config.pinned_account != norm_pin || m.config.strict_pin != norm_strict {
+                    m.config.pinned_account = norm_pin;
+                    m.config.strict_pin = norm_strict;
+                    m.bump_revision();
+                }
+            }
+            let (pinned_now, strict_now) = {
+                let m = self.metrics.lock().unwrap();
+                (m.config.pinned_account.clone(), m.config.strict_pin)
+            };
+            let eligible = count_eligible_accounts(p, pinned_now.as_deref(), strict_now);
             let mut m = self.metrics.lock().unwrap();
             if m.eligible_accounts != eligible {
                 m.eligible_accounts = eligible;
@@ -573,6 +635,26 @@ impl ProxyManager {
             }
         }
         self.metrics.lock().unwrap().snapshot_since(since_seq, max_logs)
+    }
+
+    pub async fn set_pin(&self, email: Option<String>, strict: bool) -> ProxyStatusPayload {
+        let (norm_pin, norm_strict) = normalize_pin(email, strict);
+        let maybe_db = self.db_path.lock().unwrap().clone();
+        if let Some(ref p) = maybe_db {
+            let _ = db::set_proxy_pin(p, norm_pin.as_deref(), norm_strict);
+        }
+        self.invalidate_account_cache();
+        let eligible = maybe_db
+            .as_deref()
+            .map(|p| count_eligible_accounts(p, norm_pin.as_deref(), norm_strict));
+        let mut m = self.metrics.lock().unwrap();
+        m.config.pinned_account = norm_pin;
+        m.config.strict_pin = norm_strict;
+        if let Some(e) = eligible {
+            m.eligible_accounts = e;
+        }
+        m.bump_revision();
+        m.snapshot()
     }
 
     pub fn clear_logs(&self) -> ProxyStatusPayload {
@@ -784,9 +866,28 @@ fn select_candidates(
     }
     metrics.sticky_sessions.retain(|_, v| v.expires_at > now);
 
+    let pinned = metrics
+        .config
+        .pinned_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let strict_pin = metrics.config.strict_pin && pinned.is_some();
+
+    if strict_pin {
+        let target = pinned.unwrap();
+        return accounts
+            .iter()
+            .filter(|a| a.email.eq_ignore_ascii_case(target))
+            .filter(|a| is_account_proxy_usable(a))
+            .filter(|a| !metrics.cooldowns.contains_key(&a.id))
+            .cloned()
+            .collect();
+    }
+
     let mut ready: Vec<Account> = accounts
         .iter()
-        .filter(|a| a.status.is_ready() && !a.is_token_corrupt() && !a.token.refresh_token.trim().is_empty())
+        .filter(|a| is_account_proxy_usable(a))
         .filter(|a| !metrics.cooldowns.contains_key(&a.id))
         .cloned()
         .collect();
@@ -795,7 +896,7 @@ fn select_candidates(
         // Fallback: if all accounts are on cooldown, still try non-corrupt READY ones.
         ready = accounts
             .iter()
-            .filter(|a| a.status.is_ready() && !a.is_token_corrupt() && !a.token.refresh_token.trim().is_empty())
+            .filter(|a| is_account_proxy_usable(a))
             .cloned()
             .collect();
     }
@@ -837,6 +938,18 @@ fn select_candidates(
                 let acc = ready.remove(pos);
                 ready.insert(0, acc);
             }
+        }
+    }
+
+    // Non-strict pin takes priority over pool ordering and sticky sessions whenever
+    // the pinned account is READY and NOT on cooldown.
+    if let Some(target) = pinned {
+        if let Some(pos) = ready
+            .iter()
+            .position(|a| a.email.eq_ignore_ascii_case(target) && !metrics.cooldowns.contains_key(&a.id))
+        {
+            let acc = ready.remove(pos);
+            ready.insert(0, acc);
         }
     }
 
@@ -1078,12 +1191,20 @@ async fn handle_http(state: SharedProxyState, req: Request<Incoming>) -> Respons
         }
     };
 
-    let candidates = {
+    let (candidates, strict_pin_active) = {
         let mut m = state.metrics.lock().unwrap();
-        select_candidates(&accounts, &mut m, claude_family, session_key.as_deref())
+        let strict = m.config.strict_pin && m.config.pinned_account.is_some();
+        (
+            select_candidates(&accounts, &mut m, claude_family, session_key.as_deref()),
+            strict,
+        )
     };
     if candidates.is_empty() {
-        let msg = "No READY accounts available in pool";
+        let msg = if strict_pin_active {
+            "Pinned proxy account is unavailable or on cooldown"
+        } else {
+            "No READY accounts available in pool"
+        };
         state.metrics.lock().unwrap().push_log(ProxyLogEntry {
             id: 0,
             ts_ms: Utc::now().timestamp_millis(),
@@ -1928,6 +2049,8 @@ mod tests {
             model_aliases: HashMap::new(),
             idle_timeout_secs: 0,
             max_logs: None,
+            pinned_account: None,
+            strict_pin: false,
         };
         let mut db_path = std::env::temp_dir();
         db_path.push(format!("gravity_proxy_test_{}.db", std::process::id()));
@@ -2098,6 +2221,8 @@ mod tests {
             model_aliases: HashMap::new(),
             idle_timeout_secs: 1,
             max_logs: None,
+            pinned_account: None,
+            strict_pin: false,
         };
         let idle_status = mgr
             .start(idle_cfg, db_path.clone(), reqwest::Client::new())
@@ -2149,5 +2274,134 @@ mod tests {
         assert!(delta.recent_logs.is_empty());
         assert!(delta.available_models.is_empty());
         assert_eq!(delta.total_requests, 15);
+    }
+
+    #[test]
+    fn test_pinned_non_strict_priority_and_cooldown_fallback() {
+        let accounts = vec![
+            make_acc("ultra", "ultra@x.com", AccountTier::Ultra, 100.0, 100.0),
+            make_acc("pro", "pro@x.com", AccountTier::Pro, 80.0, 80.0),
+            make_acc("pin", "Pin@X.com", AccountTier::Free, 15.0, 15.0),
+        ];
+        let mut metrics = ProxyMetrics::new(ProxyConfig {
+            pinned_account: Some("pin@x.com".to_string()),
+            strict_pin: false,
+            idle_timeout_secs: 0,
+            ..Default::default()
+        });
+        // Even with a sticky session on Ultra, non-strict pin stays at [0].
+        metrics.sticky_sessions.insert(
+            "sess-1".to_string(),
+            StickyEntry {
+                account_id: "ultra".to_string(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let c1 = select_candidates(&accounts, &mut metrics, false, Some("sess-1"));
+        assert_eq!(c1.len(), 3);
+        assert_eq!(c1[0].id, "pin");
+        assert_eq!(c1[1].id, "ultra");
+
+        // When pinned is on cooldown, fallback uses the pool (respecting sticky session).
+        metrics.mark_cooldown("pin", "Pin@X.com", "HTTP 429");
+        let c2 = select_candidates(&accounts, &mut metrics, false, Some("sess-1"));
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0].id, "ultra");
+        assert!(c2.iter().all(|a| a.id != "pin"));
+    }
+
+    #[test]
+    fn test_pinned_strict_mode_isolation() {
+        let mut non_ready_pin = make_acc("pin-rl", "rl@x.com", AccountTier::Pro, 10.0, 10.0);
+        non_ready_pin.status = AccountStatus::RateLimited;
+        let accounts = vec![
+            make_acc("ultra", "ultra@x.com", AccountTier::Ultra, 100.0, 100.0),
+            make_acc("pin", "pin@x.com", AccountTier::Free, 20.0, 20.0),
+            non_ready_pin,
+        ];
+        let mut metrics = ProxyMetrics::new(ProxyConfig {
+            pinned_account: Some("PIN@X.COM".to_string()),
+            strict_pin: true,
+            ..Default::default()
+        });
+        metrics.sticky_sessions.insert(
+            "sess-1".to_string(),
+            StickyEntry {
+                account_id: "ultra".to_string(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        // Ready pinned account -> returns ONLY [pin], ignoring sticky session & pool.
+        let c1 = select_candidates(&accounts, &mut metrics, false, Some("sess-1"));
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].id, "pin");
+
+        // Cooldown on pinned -> returns empty (never leaks to pool!).
+        metrics.mark_cooldown("pin", "pin@x.com", "HTTP 429");
+        let c2 = select_candidates(&accounts, &mut metrics, false, Some("sess-1"));
+        assert!(c2.is_empty());
+
+        // Missing pinned email -> empty.
+        metrics.cooldowns.clear();
+        metrics.config.pinned_account = Some("missing@x.com".to_string());
+        let c3 = select_candidates(&accounts, &mut metrics, false, None);
+        assert!(c3.is_empty());
+
+        // Non-READY pinned email -> empty.
+        metrics.config.pinned_account = Some("rl@x.com".to_string());
+        let c4 = select_candidates(&accounts, &mut metrics, false, None);
+        assert!(c4.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_eligible_accounts_strict_pin_and_24_7_idle_none() {
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!(
+            "gravity_proxy_pin_test_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let _ = db::open_db(&db_path).unwrap();
+
+        let acc1 = make_acc("id-1", "pool@x.com", AccountTier::Pro, 90.0, 90.0);
+        let acc2 = make_acc("id-2", "pin@x.com", AccountTier::Free, 50.0, 50.0);
+        db::upsert_account(&db_path, &acc1.email, None, None, &acc1.token).unwrap();
+        db::upsert_account(&db_path, &acc2.email, None, None, &acc2.token).unwrap();
+
+        let mgr = ProxyManager::new();
+        *mgr.db_path.lock().unwrap() = Some(db_path.clone());
+        {
+            let mut m = mgr.metrics.lock().unwrap();
+            m.running = true;
+            m.config.idle_timeout_secs = 0;
+        }
+
+        // Pool mode: 2 eligible, idle_remaining_secs is None (24/7).
+        let s_pool = mgr.status();
+        assert_eq!(s_pool.eligible_accounts, 2);
+        assert!(s_pool.idle_remaining_secs.is_none());
+        assert_eq!(s_pool.pinned_account, None);
+        assert!(!s_pool.strict_pin);
+
+        // Strict pin to existing READY account -> eligible == 1.
+        let s_pin = mgr.set_pin(Some("  PIN@X.COM ".to_string()), true).await;
+        assert_eq!(s_pin.pinned_account.as_deref(), Some("pin@x.com"));
+        assert!(s_pin.strict_pin);
+        assert_eq!(s_pin.eligible_accounts, 1);
+
+        // Strict pin to missing account -> eligible == 0.
+        let s_miss = mgr.set_pin(Some("missing@x.com".to_string()), true).await;
+        assert_eq!(s_miss.eligible_accounts, 0);
+
+        // Clear pin (empty string) -> back to pool mode, strict reset to false.
+        let s_clr = mgr.set_pin(Some("   ".to_string()), true).await;
+        assert_eq!(s_clr.pinned_account, None);
+        assert!(!s_clr.strict_pin);
+        assert_eq!(s_clr.eligible_accounts, 2);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_wal_path(&db_path));
     }
 }

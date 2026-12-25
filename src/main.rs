@@ -141,6 +141,29 @@ enum Commands {
         api_key: String,
         #[arg(long, default_value_t = 0)]
         idle_timeout: u64,
+        /// Dedicated account email to pin for proxy requests
+        #[arg(long)]
+        account: Option<String>,
+        /// Never fall back to other pool accounts when the pinned account is unavailable
+        #[arg(long)]
+        strict: bool,
+        /// Save --account / --strict as the persistent proxy pin in DB settings
+        #[arg(long)]
+        save_pin: bool,
+    },
+    /// Inspect, set, or clear the dedicated proxy account pin
+    ProxyPin {
+        /// Account email to pin (omit to inspect current pin)
+        email: Option<String>,
+        /// Never fall back to other pool accounts
+        #[arg(long)]
+        strict: bool,
+        /// Clear the dedicated proxy pin
+        #[arg(long)]
+        clear: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Run background auto-switch monitor loop (active every 5s, pool every 60s)
     Daemon {
@@ -173,7 +196,8 @@ impl Commands {
             | Self::Remove { json, .. }
             | Self::VerifyUrl { json, .. }
             | Self::SyncActive { json }
-            | Self::Add { json, .. } => *json,
+            | Self::Add { json, .. }
+            | Self::ProxyPin { json, .. } => *json,
             Self::Serve | Self::Proxy { .. } | Self::Daemon { .. } | Self::Tui => false,
         }
     }
@@ -233,6 +257,9 @@ struct StatusPayload {
     db_path: String,
     ready_count: usize,
     blocked_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_account: Option<String>,
+    strict_pin: bool,
     accounts: Vec<AccountSummary>,
 }
 
@@ -246,6 +273,7 @@ impl StatusPayload {
     ) -> Self {
         let ready_count = accounts.iter().filter(|a| a.status.is_ready()).count();
         let blocked_count = accounts.iter().filter(|a| a.status.is_blocked()).count();
+        let (pinned_account, strict_pin) = db::get_proxy_pin(db_path).unwrap_or((None, false));
         Self {
             elapsed_ms,
             cached,
@@ -253,6 +281,8 @@ impl StatusPayload {
             db_path: db_path.display().to_string(),
             ready_count,
             blocked_count,
+            pinned_account,
+            strict_pin,
             accounts: accounts.iter().map(AccountSummary::from).collect(),
         }
     }
@@ -369,6 +399,10 @@ enum ServeCommand {
         idle_timeout_secs: u64,
         #[serde(default)]
         max_logs: Option<usize>,
+        #[serde(default)]
+        pinned_account: Option<String>,
+        #[serde(default)]
+        strict_pin: Option<bool>,
     },
     ProxyStop,
     ProxyStatus {
@@ -379,6 +413,12 @@ enum ServeCommand {
     },
     ProxyClearLogs,
     ProxyResetCooldowns,
+    ProxySetPin {
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        strict: bool,
+    },
 }
 
 fn default_proxy_port() -> u16 {
@@ -689,6 +729,14 @@ async fn exec_next(
         .or_else(|| accounts.iter().find(|a| a.is_active).map(|a| a.id.clone()));
 
     let mut effective_exclude: Vec<String> = exclude.to_vec();
+    if let Ok((Some(pinned), _)) = db::get_proxy_pin(db_path) {
+        if !effective_exclude
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&pinned))
+        {
+            effective_exclude.push(pinned);
+        }
+    }
     let mut last_err: Option<anyhow::Error> = None;
 
     // Fast path: live-verify top cached candidate and try switching; on switch failure, exclude and retry.
@@ -907,7 +955,29 @@ async fn handle_serve_request(
                 model_aliases,
                 idle_timeout_secs,
                 max_logs,
+                pinned_account,
+                strict_pin,
             } => {
+                let (effective_pin, effective_strict) = match (pinned_account, strict_pin) {
+                    (Some(email), s) => {
+                        let trimmed = email.trim();
+                        let pin_opt = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_ascii_lowercase())
+                        };
+                        let st = s.unwrap_or(false) && pin_opt.is_some();
+                        let _ = db::set_proxy_pin(db_path, pin_opt.as_deref(), st);
+                        (pin_opt, st)
+                    }
+                    (None, Some(s)) => {
+                        let (db_pin, _) = db::get_proxy_pin(db_path).unwrap_or((None, false));
+                        let st = s && db_pin.is_some();
+                        let _ = db::set_proxy_pin(db_path, db_pin.as_deref(), st);
+                        (db_pin, st)
+                    }
+                    (None, None) => db::get_proxy_pin(db_path).unwrap_or((None, false)),
+                };
                 let cfg = ProxyConfig {
                     port,
                     lan_access,
@@ -915,6 +985,8 @@ async fn handle_serve_request(
                     model_aliases,
                     idle_timeout_secs,
                     max_logs,
+                    pinned_account: effective_pin,
+                    strict_pin: effective_strict,
                 };
                 let payload = proxy_mgr
                     .start(cfg, db_path.to_path_buf(), client.clone())
@@ -938,6 +1010,10 @@ async fn handle_serve_request(
             }
             ServeCommand::ProxyResetCooldowns => {
                 let payload = proxy_mgr.reset_cooldowns();
+                Ok(serde_json::to_value(payload)?)
+            }
+            ServeCommand::ProxySetPin { email, strict } => {
+                let payload = proxy_mgr.set_pin(email, strict).await;
                 Ok(serde_json::to_value(payload)?)
             }
         }
@@ -1264,9 +1340,28 @@ async fn run(cli: Cli) -> Result<()> {
             lan,
             api_key,
             idle_timeout,
+            account,
+            strict,
+            save_pin,
         } => {
             let client = build_http_client()?;
             let mgr = ProxyManager::new();
+            let (pinned_account, strict_pin) = if let Some(ref acc) = account {
+                let trimmed = acc.trim();
+                let pin_opt = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_ascii_lowercase())
+                };
+                let st = strict && pin_opt.is_some();
+                if save_pin {
+                    db::set_proxy_pin(&db_path, pin_opt.as_deref(), st)?;
+                }
+                (pin_opt, st)
+            } else {
+                let (db_pin, db_strict) = db::get_proxy_pin(&db_path).unwrap_or((None, false));
+                (db_pin, db_strict || strict)
+            };
             let cfg = ProxyConfig {
                 port,
                 lan_access: lan,
@@ -1274,23 +1369,58 @@ async fn run(cli: Cli) -> Result<()> {
                 model_aliases: HashMap::new(),
                 idle_timeout_secs: idle_timeout,
                 max_logs: None,
+                pinned_account,
+                strict_pin,
             };
             let status = mgr.start(cfg, db_path, client).await?;
             eprintln!(
-                "gravity-switch proxy listening on http://{}:{} (auth={})",
-                status.bind_addr, status.port, status.api_key_set
+                "gravity-switch proxy listening on http://{}:{} (auth={}, pin={:?}, strict={})",
+                status.bind_addr,
+                status.port,
+                status.api_key_set,
+                status.pinned_account,
+                status.strict_pin
             );
             tokio::signal::ctrl_c().await?;
             let _ = mgr.stop().await;
             eprintln!("gravity-switch proxy stopped.");
+        }
+        Commands::ProxyPin {
+            email,
+            strict,
+            clear,
+            json,
+        } => {
+            if clear {
+                db::set_proxy_pin(&db_path, None, false)?;
+            } else if let Some(ref em) = email {
+                db::set_proxy_pin(&db_path, Some(em), strict)?;
+            }
+            let (pinned_account, strict_pin) = db::get_proxy_pin(&db_path)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "pinned_account": pinned_account,
+                        "strict_pin": strict_pin,
+                    }))?
+                );
+            } else if let Some(ref em) = pinned_account {
+                println!(
+                    "Pinned proxy account: {} (strict={})",
+                    em, strict_pin
+                );
+            } else {
+                println!("No proxy account pinned (full pool mode).");
+            }
         }
         Commands::Daemon {
             active_secs,
             pool_secs,
             threshold,
             family,
-            strategy: _strategy,
-            exclude: _exclude,
+            strategy,
+            exclude,
             no_resume,
         } => {
             let cfg = DaemonConfig {
@@ -1302,7 +1432,7 @@ async fn run(cli: Cli) -> Result<()> {
                 prefer_pro: true,
                 watch_family: family,
             };
-            daemon::run_daemon(db_path, cfg).await?;
+            daemon::run_daemon_with_options(db_path, cfg, strategy, exclude).await?;
         }
         Commands::Tui => {
             let cfg = DaemonConfig::default();

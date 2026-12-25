@@ -24,16 +24,13 @@ fn db_cache_key(path: &Path) -> Option<(PathBuf, u64)> {
     file_inode(path).map(|ino| (canon, ino))
 }
 
-fn has_accounts_table(conn: &Connection) -> Result<bool> {
-    match conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts' LIMIT 1",
+fn has_required_tables(conn: &Connection) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('accounts', 'settings')",
         [],
-        |_| Ok(()),
-    ) {
-        Ok(()) => Ok(true),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+        |r| r.get(0),
+    )?;
+    Ok(count == 2)
 }
 
 /// Default path to GravitySwitch's standalone SQLite account database.
@@ -120,7 +117,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     let needs_init = if !existed || !cached {
         true
     } else {
-        !has_accounts_table(&conn)?
+        !has_required_tables(&conn)?
     };
 
     if needs_init {
@@ -150,7 +147,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
                 lifecycle_generation TEXT,
                 google_usage_identity_json TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email);",
+            CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email);
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
         )?;
         let has_lifecycle_col: bool = {
             let mut stmt = conn.prepare("PRAGMA table_info(accounts)")?;
@@ -617,8 +618,89 @@ pub fn remove_account(path: &Path, email_or_id: &str) -> Result<Option<String>> 
         return Ok(None);
     };
     tx.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+    let pinned: Option<String> = {
+        let mut stmt = tx.prepare("SELECT value FROM settings WHERE key = 'proxy_pinned_email' LIMIT 1")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Some(row.get(0)?)
+        } else {
+            None
+        }
+    };
+    if pinned
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case(email.trim()))
+    {
+        tx.execute("DELETE FROM settings WHERE key = 'proxy_pinned_email'", [])?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('proxy_strict_pin', 'false')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok(Some(email))
+}
+
+/// Read the dedicated proxy account pin `(pinned_email, strict_pin)` from the `settings` table.
+pub fn get_proxy_pin(path: &Path) -> Result<(Option<String>, bool)> {
+    let conn = open_db(path)?;
+    let pinned_raw: Option<String> = match conn.query_row(
+        "SELECT value FROM settings WHERE key = 'proxy_pinned_email' LIMIT 1",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let pinned = pinned_raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let strict: bool = match conn.query_row(
+        "SELECT value FROM settings WHERE key = 'proxy_strict_pin' LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(v) => v.trim().eq_ignore_ascii_case("true"),
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((pinned, strict))
+}
+
+/// Persist or clear the dedicated proxy account pin `(pinned_email, strict_pin)` in the `settings` table.
+pub fn set_proxy_pin(path: &Path, email: Option<&str>, strict: bool) -> Result<()> {
+    let mut conn = open_db(path)?;
+    let tx = conn.transaction()?;
+    let normalized = email
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match normalized {
+        Some(addr) => {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('proxy_pinned_email', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![addr],
+            )?;
+            let strict_str = if strict { "true" } else { "false" };
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('proxy_strict_pin', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![strict_str],
+            )?;
+        }
+        None => {
+            tx.execute("DELETE FROM settings WHERE key = 'proxy_pinned_email'", [])?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('proxy_strict_pin', 'false')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1005,6 +1087,51 @@ mod tests {
         let active = load_active_account(&path).unwrap().unwrap();
         assert_eq!(active.id, "acc-newer");
         assert_eq!(active.email, "newer@example.com");
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_proxy_pin_crud_and_clear_on_remove() {
+        let path = create_test_db();
+
+        // Pre-existing DB without settings table should initialize cleanly.
+        assert_eq!(get_proxy_pin(&path).unwrap(), (None, false));
+
+        // Trim + lowercase normalization and strict flag persistence.
+        set_proxy_pin(&path, Some("  User@Example.COM  "), true).unwrap();
+        assert_eq!(
+            get_proxy_pin(&path).unwrap(),
+            (Some("user@example.com".to_string()), true)
+        );
+
+        // Removing a different account must preserve the pin.
+        let tok = TokenData {
+            access_token: "ya29.other".to_string(),
+            refresh_token: "1//other".to_string(),
+            ..Default::default()
+        };
+        upsert_account(&path, "other@example.com", None, None, &tok).unwrap();
+        assert_eq!(
+            remove_account(&path, "other@example.com").unwrap().as_deref(),
+            Some("other@example.com")
+        );
+        assert_eq!(
+            get_proxy_pin(&path).unwrap(),
+            (Some("user@example.com".to_string()), true)
+        );
+
+        // Removing the pinned account (case-insensitive) clears pin and resets strict.
+        assert_eq!(
+            remove_account(&path, "USER@example.com").unwrap().as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(get_proxy_pin(&path).unwrap(), (None, false));
+
+        // Blank/None clears pin and forces strict = false.
+        set_proxy_pin(&path, Some("pin@example.com"), true).unwrap();
+        set_proxy_pin(&path, Some("   "), true).unwrap();
+        assert_eq!(get_proxy_pin(&path).unwrap(), (None, false));
+
         cleanup_sqlite_files(&path);
     }
 }

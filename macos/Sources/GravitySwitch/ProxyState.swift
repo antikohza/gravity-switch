@@ -67,8 +67,15 @@ final class ProxyState: ObservableObject {
     @Published var modelAliases: [String: String] {
         didSet { UserDefaults.standard.set(modelAliases, forKey: Keys.modelAliases) }
     }
+    @Published var pinnedAccount: String {
+        didSet { UserDefaults.standard.set(pinnedAccount, forKey: Keys.pinnedAccount) }
+    }
+    @Published var strictPin: Bool {
+        didSet { UserDefaults.standard.set(strictPin, forKey: Keys.strictPin) }
+    }
 
     var onNotice: ((String, Bool) -> Void)?
+    var onPinChanged: ((String?, Bool) -> Void)?
 
     private enum Keys {
         static let port = "gs.proxy.port"
@@ -77,6 +84,8 @@ final class ProxyState: ObservableObject {
         static let autoStart = "gs.proxy.autoStart"
         static let idleTimeoutSecs = "gs.proxy.idleTimeoutSecs"
         static let modelAliases = "gs.proxy.modelAliases"
+        static let pinnedAccount = "gs.proxy.pinnedAccount"
+        static let strictPin = "gs.proxy.strictPin"
     }
 
     private let client: EngineClient
@@ -84,6 +93,8 @@ final class ProxyState: ObservableObject {
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "com.gravityswitch.path-monitor", qos: .utility)
     private var hasAutoStarted = false
+    private var lastNotifiedPinEmail: String?
+    private var lastNotifiedStrictPin: Bool = false
 
     init(client: EngineClient) {
         self.client = client
@@ -96,6 +107,11 @@ final class ProxyState: ObservableObject {
         self.autoStart = defaults.object(forKey: Keys.autoStart) as? Bool ?? false
         self.idleTimeoutSecs = defaults.object(forKey: Keys.idleTimeoutSecs) as? Int ?? 1800
         self.modelAliases = defaults.dictionary(forKey: Keys.modelAliases) as? [String: String] ?? [:]
+        self.pinnedAccount = (defaults.string(forKey: Keys.pinnedAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.strictPin = defaults.bool(forKey: Keys.strictPin)
+        self.lastNotifiedPinEmail = self.pinnedAccount.isEmpty ? nil : self.pinnedAccount.lowercased()
+        self.lastNotifiedStrictPin = self.strictPin
         if self.lanAccess {
             self.cachedLanIPv4 = Self.detectLocalIPv4()
             updatePathMonitor()
@@ -155,11 +171,17 @@ final class ProxyState: ObservableObject {
     var hasPendingRestartChanges: Bool {
         guard status.running else { return false }
         let keyMatches = status.apiKeySet == !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let localPin = normalizedPinEmail(pinnedAccount)
+        let statusPin = normalizedPinEmail(status.pinnedAccount)
+        let pinMatches = localPin?.lowercased() == statusPin?.lowercased()
+        let strictMatches = (localPin == nil ? false : strictPin) == (statusPin == nil ? false : status.strictPin)
         return status.port != configuredPort
             || status.lanAccess != lanAccess
             || status.idleTimeoutSecs != idleTimeoutSecs
             || status.modelAliases != modelAliases
             || !keyMatches
+            || !pinMatches
+            || !strictMatches
     }
 
     var selectableModels: [String] {
@@ -189,6 +211,8 @@ final class ProxyState: ObservableObject {
         guard let port = validatedPort() else { return }
         if portText != "\(port)" { portText = "\(port)" }
         refreshLanIPv4()
+        let pinEmail = normalizedPinEmail(pinnedAccount)
+        let effectiveStrict = pinEmail == nil ? false : strictPin
         isBusy = true
 
         Task { [weak self] in
@@ -201,7 +225,9 @@ final class ProxyState: ObservableObject {
                     apiKey: self.apiKey,
                     modelAliases: self.modelAliases,
                     idleTimeoutSecs: self.idleTimeoutSecs,
-                    maxLogs: self.logLimit
+                    maxLogs: self.logLimit,
+                    pinnedAccount: pinEmail,
+                    strictPin: effectiveStrict
                 )
                 self.applyStatus(next)
                 self.onNotice?("Proxy listening on \(next.bindAddr)", false)
@@ -216,6 +242,8 @@ final class ProxyState: ObservableObject {
         guard let port = validatedPort() else { return }
         if portText != "\(port)" { portText = "\(port)" }
         refreshLanIPv4()
+        let pinEmail = normalizedPinEmail(pinnedAccount)
+        let effectiveStrict = pinEmail == nil ? false : strictPin
         isBusy = true
 
         Task { [weak self] in
@@ -231,12 +259,35 @@ final class ProxyState: ObservableObject {
                     apiKey: self.apiKey,
                     modelAliases: self.modelAliases,
                     idleTimeoutSecs: self.idleTimeoutSecs,
-                    maxLogs: self.logLimit
+                    maxLogs: self.logLimit,
+                    pinnedAccount: pinEmail,
+                    strictPin: effectiveStrict
                 )
                 self.applyStatus(next)
                 self.onNotice?("Proxy restarted on \(next.bindAddr)", false)
             } catch {
                 self.onNotice?("Proxy restart failed: \(error.localizedDescription)", true)
+            }
+        }
+    }
+
+    func setPinnedAccount(_ email: String?, strict: Bool? = nil) {
+        let normalized = normalizedPinEmail(email)
+        let effectiveStrict = normalized == nil ? false : (strict ?? strictPin)
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let next = try await self.client.proxySetPin(email: normalized, strict: effectiveStrict)
+                self.applyStatus(next)
+                if let resolved = self.normalizedPinEmail(next.pinnedAccount) {
+                    let suffix = next.strictPin ? " (strict)" : ""
+                    self.onNotice?("Proxy pinned to \(Theme.emailHandle(resolved))\(suffix)", false)
+                } else {
+                    self.onNotice?("Proxy set to full pool", false)
+                }
+            } catch {
+                self.onNotice?("Failed to update proxy account: \(error.localizedDescription)", true)
             }
         }
     }
@@ -607,6 +658,8 @@ final class ProxyState: ObservableObject {
                 idleTimeoutSecs: next.idleTimeoutSecs,
                 idleRemainingSecs: next.idleRemainingSecs,
                 cooldowns: next.cooldowns,
+                pinnedAccount: next.pinnedAccount,
+                strictPin: next.strictPin,
                 revision: next.revision > 0 ? next.revision : status.revision,
                 unchanged: false
             )
@@ -614,10 +667,34 @@ final class ProxyState: ObservableObject {
             merged = next
         }
 
+        let authPin = normalizedPinEmail(merged.pinnedAccount)
+        let authPinString = authPin ?? ""
+        let authStrict = authPin == nil ? false : merged.strictPin
+        if pinnedAccount != authPinString {
+            pinnedAccount = authPinString
+        }
+        if strictPin != authStrict {
+            strictPin = authStrict
+        }
+        let lowerPin = authPin?.lowercased()
+        let prevPin = lastNotifiedPinEmail
+        let prevStrict = lastNotifiedStrictPin
+        if prevPin != lowerPin || prevStrict != authStrict {
+            lastNotifiedPinEmail = lowerPin
+            lastNotifiedStrictPin = authStrict
+            onPinChanged?(authPin, authStrict)
+        }
+
         if status != merged {
             status = merged
         }
         updatePollingLoop()
+    }
+
+    private func normalizedPinEmail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func updatePollingLoop() {

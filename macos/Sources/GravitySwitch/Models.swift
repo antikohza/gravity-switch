@@ -196,6 +196,8 @@ struct StatusPayload: Codable, Sendable {
     let readyCount: Int
     let blockedCount: Int
     let accounts: [AccountSummary]
+    let pinnedAccount: String?
+    let strictPin: Bool
 
     enum CodingKeys: String, CodingKey {
         case elapsedMs = "elapsed_ms"
@@ -205,6 +207,21 @@ struct StatusPayload: Codable, Sendable {
         case readyCount = "ready_count"
         case blockedCount = "blocked_count"
         case accounts
+        case pinnedAccount = "pinned_account"
+        case strictPin = "strict_pin"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        elapsedMs = try c.decode(UInt64.self, forKey: .elapsedMs)
+        cached = try c.decode(Bool.self, forKey: .cached)
+        activeOnly = try c.decode(Bool.self, forKey: .activeOnly)
+        dbPath = try c.decode(String.self, forKey: .dbPath)
+        readyCount = try c.decode(Int.self, forKey: .readyCount)
+        blockedCount = try c.decode(Int.self, forKey: .blockedCount)
+        accounts = try c.decode([AccountSummary].self, forKey: .accounts)
+        pinnedAccount = try c.decodeIfPresent(String.self, forKey: .pinnedAccount)
+        strictPin = try c.decodeIfPresent(Bool.self, forKey: .strictPin) ?? false
     }
 }
 

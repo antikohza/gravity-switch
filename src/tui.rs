@@ -442,6 +442,14 @@ fn maybe_trigger_auto_switch(
             excluded_emails.push(acc.email.clone());
         }
     }
+    if let Ok((Some(pinned), _)) = db::get_proxy_pin(db_path) {
+        if !excluded_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&pinned))
+        {
+            excluded_emails.push(pinned);
+        }
+    }
 
     let Some(candidate) = daemon::pick_best_candidate_with_strategy(
         &state.accounts,
@@ -487,12 +495,18 @@ fn trigger_next_best_switch(
         return;
     }
     let exclude_id = state.active_account().map(|a| a.id.as_str());
-    let Some(candidate) = daemon::pick_best_candidate(
+    let mut excluded_emails = Vec::new();
+    if let Ok((Some(pinned), _)) = db::get_proxy_pin(db_path) {
+        excluded_emails.push(pinned);
+    }
+    let Some(candidate) = daemon::pick_best_candidate_with_strategy(
         &state.accounts,
         exclude_id,
         state.config.prefer_pro,
         state.config.switch_threshold_pct,
         state.config.watch_family,
+        daemon::SwitchStrategy::HighestQuota,
+        &excluded_emails,
     )
     .cloned() else {
         state.push_log(format!(

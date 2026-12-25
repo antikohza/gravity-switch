@@ -93,6 +93,12 @@ struct GravitySwitchApp: App {
         proxy.onNotice = { [weak app] msg, isErr in
             app?.reportNotice(msg, isError: isErr)
         }
+        proxy.onPinChanged = { [weak app] email, strict in
+            app?.applyProxyPin(email: email, strict: strict)
+        }
+        app.onSetProxyPin = { [weak proxy] email, strict in
+            proxy?.setPinnedAccount(email, strict: strict)
+        }
         _appState = StateObject(wrappedValue: app)
         _proxyState = StateObject(wrappedValue: proxy)
     }
