@@ -17,7 +17,7 @@ struct ProxyView: View {
     @StateObject private var ui = ProxyViewUIState()
 
     var body: some View {
-        ScrollView {
+        ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 24) {
                 header
                 Divider()
@@ -32,6 +32,7 @@ struct ProxyView: View {
                 usageAndLogsSection
             }
             .padding(28)
+            .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Theme.windowBackground)
@@ -221,6 +222,7 @@ struct ProxyView: View {
                 .padding(12)
                 .background(Color.primary.opacity(0.04))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -365,7 +367,7 @@ struct ProxyView: View {
                         }
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12).monospaced())
-                        .frame(width: 220)
+                        .frame(minWidth: 140, idealWidth: 220, maxWidth: 280)
 
                         Button(ui.revealApiKey ? "Hide" : "Reveal") {
                             ui.revealApiKey.toggle()
@@ -452,13 +454,13 @@ struct ProxyView: View {
                             TextField("From (e.g. gpt-4o)", text: $ui.aliasFrom)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12).monospaced())
-                                .frame(width: 150)
+                                .frame(minWidth: 110, idealWidth: 150, maxWidth: 180)
                             Text("→")
                                 .foregroundStyle(.tertiary)
                             TextField("To (e.g. gemini-2.5-pro)", text: $ui.aliasTo)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12).monospaced())
-                                .frame(width: 170)
+                                .frame(minWidth: 120, idealWidth: 170, maxWidth: 210)
                             Button("Add") {
                                 proxy.addAlias(from: ui.aliasFrom, to: ui.aliasTo)
                                 ui.aliasFrom = ""
@@ -521,7 +523,11 @@ struct ProxyView: View {
                 }
             }
 
-            HStack(spacing: 20) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 74), spacing: 16, alignment: .leading)],
+                alignment: .leading,
+                spacing: 12
+            ) {
                 statItem(label: "Requests", value: "\(proxy.status.totalRequests)")
                 statItem(label: "Success", value: successRate)
                 statItem(

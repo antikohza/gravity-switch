@@ -14,10 +14,18 @@ struct MainWindowView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-        } content: {
-            accountList
         } detail: {
-            detailPane
+            if state.overviewMode == .none {
+                HSplitView {
+                    accountList
+                        .frame(minWidth: 260, idealWidth: 320, maxWidth: 420)
+                    detailPane
+                        .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                detailPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .searchable(text: $state.searchText, placement: .toolbar, prompt: "Filter accounts")
         .toolbar {
@@ -360,7 +368,6 @@ struct MainWindowView: View {
                 .listStyle(.inset)
             }
         }
-        .navigationSplitViewColumnWidth(min: 310, ideal: 360, max: 460)
     }
 
     // MARK: - Column 3: Detail Pane

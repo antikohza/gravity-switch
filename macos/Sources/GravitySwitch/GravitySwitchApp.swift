@@ -161,7 +161,9 @@ struct GravitySwitchApp: App {
                 .disabled(appState.selectedAccount == nil)
             }
 
-            CommandMenu("View") {
+            CommandGroup(after: .sidebar) {
+                Divider()
+
                 Button("Pool Overview") {
                     appState.overviewMode = .pool
                 }
